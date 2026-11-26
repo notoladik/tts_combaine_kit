@@ -34,6 +34,14 @@ CANONICAL_AUDIO_CFG = {
 }
 
 MUSEUM_MODELS = {
+    "tacotron1": {
+        "model": "tacotron",
+        "r": 5,
+        "memory_size": 5,
+        "prenet_dropout": 0.5,
+        "batch_size": 24,
+        "lr": 1e-3,
+    },
     "tacotron2_ddc": {
         "model": "tacotron2",
         "r": 2,
@@ -76,6 +84,30 @@ MUSEUM_MODELS = {
         "lr": 2e-4,
     },
 }
+
+MUSEUM_VOCODERS = {
+    "wavernn": {"model": "wavernn", "batch_size": 32, "lr": 1e-4},
+    "univnet": {"model": "univnet", "batch_size": 16, "lr": 1e-4},
+    "wavegrad": {"model": "wavegrad", "batch_size": 32, "lr": 1e-4},
+    "melgan": {"model": "melgan_generator", "batch_size": 16, "lr": 1e-4},
+    "multiband_melgan": {"model": "multiband_melgan_generator", "batch_size": 16, "lr": 1e-4},
+    "hifigan": {"model": "hifigan_generator", "batch_size": 16, "lr": 2e-4},
+}
+
+
+def build_coqui_vocoder_config(voc_key: str, dataset_root: str, output_root: str) -> dict:
+    base = dict(MUSEUM_VOCODERS[voc_key])
+    return {
+        **base,
+        "run_name": f"vocoder_{voc_key}",
+        "output_path": str(Path(output_root) / f"vocoder_{voc_key}"),
+        "audio": CANONICAL_AUDIO_CFG,
+        "data_path": str(Path(dataset_root) / "wavs"),
+        "epochs": 500,
+        "save_step": 1000,
+        "save_n_checkpoints": 3,
+        "mixed_precision": True,
+    }
 
 
 def _collect_dataset_chars_and_speakers(dataset_root: str):

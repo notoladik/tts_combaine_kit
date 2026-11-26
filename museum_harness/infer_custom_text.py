@@ -35,6 +35,17 @@ def maybe_auto_stress(text: str) -> str:
         return text
 
 
+def parse_speaker_weighting(spec: str) -> Dict[int, float]:
+    """Разбирает строку весов в стиле Uberduck (`0:0.5 1:0.5` или `1:1.25 0:-0.25`) в словарь."""
+    weights: Dict[int, float] = {}
+    for token in (spec or "").strip().split():
+        if ":" not in token:
+            continue
+        sid_str, w_str = token.split(":", 1)
+        weights[int(sid_str)] = float(w_str)
+    return weights
+
+
 def synth_frankenstein_variants(
     text_stressed: str,
     ckpt_path: Optional[Path],
@@ -42,18 +53,30 @@ def synth_frankenstein_variants(
     vocoder_onnx: Optional[Path],
     out_dir: Path,
     device: str = "auto",
+    vocoder_bridge: Optional[ModularVocoderBridge] = None,
+    speaker_weighting: str = "",
+    active_speakers: Optional[List[Tuple[int, str, int]]] = None,
 ) -> Tuple[List[Tuple[str, Path]], Optional[np.ndarray]]:
-    """Генерирует несколько пресетов Франкенштейна и возвращает (список (имя, wav), мел для сравнения вокодеров)."""
+    """Генерирует пресеты Франкенштейна (и при наличии active_speakers — прогон по всем спикерам)."""
     cfg = FrankensteinConfig()
-    voc = ModularVocoderBridge(str(vocoder_onnx) if vocoder_onnx else None, cfg)
+    voc = vocoder_bridge or ModularVocoderBridge(str(vocoder_onnx) if vocoder_onnx else None, cfg)
     _, pids, lids = text_to_phonemes_and_ids(text_stressed)
 
-    presets = [
+    presets: List[Tuple[str, int, int, float, int, int]] = [
         ("frankenstein_denis", 0, 0, 0.0, 0, 1),
         ("frankenstein_nikolai_retro", 1, 1, 0.0, 1, 0),
         ("frankenstein_nikolai_wide", 1, 1, 0.0, 0, 1),
         ("frankenstein_cyborg_50_50", 0, 1, 0.5, 0, 1),
+        ("frankenstein_hyper_retro_125", 0, 1, 1.25, 0, 1),
     ]
+    if active_speakers:
+        known_ids = {p[1] for p in presets}
+        for sid, sname, bw in active_speakers:
+            if sid not in known_ids:
+                presets.append((f"frankenstein_spk{sid}_{sname}", sid, sid, 0.0, 0, bw))
+
+    custom_weights = parse_speaker_weighting(speaker_weighting)
+    active_ids = [s[0] for s in active_speakers] if active_speakers else [0, 1]
 
     results: List[Tuple[str, Path]] = []
     saved_mel: Optional[np.ndarray] = None
@@ -72,6 +95,21 @@ def synth_frankenstein_variants(
         l_t = torch.tensor([lids], dtype=torch.long, device=dev)
 
         with torch.no_grad():
+            if custom_weights:
+                mel = tts.infer(
+                    p_t, l_t,
+                    prosody_id=0,
+                    bw_id=1,
+                    speaker_weights=custom_weights,
+                    active_speaker_ids=active_ids,
+                    noise_scale=0.45,
+                )["mel"][0].cpu().numpy()
+                saved_mel = mel
+                wav = voc.decode(mel)
+                out_wav = out_dir / "frankenstein_custom_mix.wav"
+                sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
+                results.append(("frankenstein_custom_mix", out_wav))
+
             for name, sp_a, sp_b, alpha, pros, bw in presets:
                 mel = tts.infer(
                     p_t, l_t,
@@ -166,6 +204,8 @@ def compare_vocoders_on_mel(
     out_dir: Path,
     cfg: FrankensteinConfig,
     vocoder_onnx_list: List[Path],
+    device: str = "auto",
+    bigvgan_repo: str = "nvidia/bigvgan_v2_22khz_80band_256x",
 ) -> List[Tuple[str, Path]]:
     """Сравнивает несколько вокодеров на ОДНОЙ и той же мел-спектрограмме."""
     results: List[Tuple[str, Path]] = []
@@ -173,6 +213,16 @@ def compare_vocoders_on_mel(
     gl_path = out_dir / "vocoder_cmp__griffin_lim.wav"
     sf.write(str(gl_path), gl_wav, cfg.sample_rate, subtype="PCM_16")
     results.append(("vocoder_cmp__griffin_lim", gl_path))
+
+    for mode, label in [("bigvgan_pt", "bigvgan_v2"), ("vocos_pt", "vocos_istft"), ("waveglow_pt", "waveglow_flow"), ("world", "world_retro")]:
+        try:
+            bridge = ModularVocoderBridge(cfg=cfg, mode=mode, bigvgan_repo=bigvgan_repo, device=device)
+            wav = bridge.decode(mel_2d)
+            out_wav = out_dir / f"vocoder_cmp__{label}.wav"
+            sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
+            results.append((f"vocoder_cmp__{label}", out_wav))
+        except Exception as exc:
+            print(f"[Vocoder skip {label}] {exc}")
 
     for vp in vocoder_onnx_list:
         if vp.exists():
@@ -211,11 +261,40 @@ def write_custom_html(text: str, stressed: str, items: List[Tuple[str, Path]], o
     out_html.write_text(doc, encoding="utf-8")
 
 
+def _load_active_speakers(speakers_json: Optional[str]) -> Optional[List[Tuple[int, str, int]]]:
+    if not speakers_json:
+        return None
+    p = Path(speakers_json)
+    if not p.exists():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    out = []
+    if isinstance(data, dict):
+        for name, info in data.items():
+            if isinstance(info, dict) and "speaker_id" in info:
+                out.append((int(info["speaker_id"]), str(name), int(info.get("bw_id", 1))))
+    return sorted(out) or None
+
+
 def run_once(args, raw_text: str):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stressed = maybe_auto_stress(raw_text)
     phon_str, _, _ = text_to_phonemes_and_ids(stressed)
+
+    cfg = FrankensteinConfig()
+    voc_bridge = ModularVocoderBridge(
+        onnx_path=args.vocoder_onnx[0] if args.vocoder_onnx else None,
+        cfg=cfg,
+        mode=args.vocoder_mode,
+        hifigan_ckpt=args.hifigan_ckpt or None,
+        hifigan_config=args.hifigan_config or None,
+        vocos_ckpt=args.vocos_ckpt or None,
+        vocos_config=args.vocos_config or None,
+        bigvgan_repo=args.bigvgan_repo,
+        device=args.device,
+    )
+    active_spks = _load_active_speakers(args.speakers_json)
 
     all_items: List[Tuple[str, Path]] = []
     fr_items, fr_mel = synth_frankenstein_variants(
@@ -225,6 +304,9 @@ def run_once(args, raw_text: str):
         Path(args.vocoder_onnx[0]) if args.vocoder_onnx else None,
         out_dir,
         device=args.device,
+        vocoder_bridge=voc_bridge,
+        speaker_weighting=args.speaker_weighting,
+        active_speakers=active_spks,
     )
     all_items.extend(fr_items)
 
@@ -235,7 +317,7 @@ def run_once(args, raw_text: str):
 
     if fr_mel is not None and args.compare_vocoders:
         v_paths = [Path(p) for p in (args.vocoder_onnx or [])]
-        all_items.extend(compare_vocoders_on_mel(fr_mel, out_dir, FrankensteinConfig(), v_paths))
+        all_items.extend(compare_vocoders_on_mel(fr_mel, out_dir, cfg, v_paths, device=args.device, bigvgan_repo=args.bigvgan_repo))
 
     if all_items:
         html_path = out_dir / "custom_compare.html"
@@ -251,9 +333,17 @@ def main():
     ap.add_argument("--interactive", action="store_true", help="Интерактивный ввод фраз в терминале на локальном ПК")
     ap.add_argument("--frankenstein-ckpt", default=None, help="Путь к latest.pt Франкенштейна (Colab/GPU)")
     ap.add_argument("--frankenstein-onnx", default=None, help="Путь к frankenstein_acoustic.onnx (локальный CPU)")
+    ap.add_argument("--speaker-weighting", default="", help="Взвешивание спикеров: '0:0.5 1:0.5' или '1:1.25 0:-0.25'")
+    ap.add_argument("--speakers-json", default="", help="Путь к speakers.json из dataset_pack.tar для прогона всех спикеров")
     ap.add_argument("--museum-runs", default=None, help="Папка с чекпоинтами Coqui museum_runs")
     ap.add_argument("--coqui-speaker", default="nikolai", help="Имя спикера для чекпоинтов Coqui (denis/nikolai)")
+    ap.add_argument("--vocoder-mode", default="auto", choices=["auto", "bigvgan_pt", "vocos_pt", "waveglow_pt", "world", "griffin_lim", "onnx", "hifigan_pt"])
     ap.add_argument("--vocoder-onnx", nargs="*", default=[], help="Один или несколько .onnx вокодеров (HiFi-GAN/Vocos)")
+    ap.add_argument("--bigvgan-repo", default="nvidia/bigvgan_v2_22khz_80band_256x", help="HuggingFace ID или путь BigVGAN v2")
+    ap.add_argument("--hifigan-ckpt", default="", help="Чекпоинт PyTorch HiFi-GAN (путь, URL или Google Drive ID)")
+    ap.add_argument("--hifigan-config", default="", help="config.json для PyTorch HiFi-GAN")
+    ap.add_argument("--vocos-ckpt", default="", help="Чекпоинт/репо PyTorch Vocos")
+    ap.add_argument("--vocos-config", default="", help="YAML-конфиг для локального PyTorch Vocos")
     ap.add_argument("--compare-vocoders", action="store_true", help="Прогнать мел Франкенштейна через все вокодеры")
     ap.add_argument("--out-dir", default="custom_eval_out", help="Куда сохранять .wav и custom_compare.html")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])

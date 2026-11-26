@@ -4,7 +4,7 @@ model.py — Сквозная сборка мультиспикерного дв
 """
 
 import math
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -171,6 +171,8 @@ class FrankensteinTTS(nn.Module):
         bw_id: int = 1,
         morph_speaker_b: Optional[int] = None,
         morph_alpha: float = 0.0,
+        speaker_weights: Optional[Dict[int, float]] = None,
+        active_speaker_ids: Optional[List[int]] = None,
         length_scale: float = 1.0,
         pitch_scale: float = 1.0,
         pitch_shift_semitones: float = 0.0,
@@ -180,6 +182,8 @@ class FrankensteinTTS(nn.Module):
         Синтез мел-спектрограммы с развязкой тембра/просодии/полосы и морфингом голосов:
         - morph_alpha = 0.5 (speaker_id=0, morph_speaker_b=1) -> Киборг 50/50 Денис+Николай
         - morph_alpha = 1.25 (speaker_id=0, morph_speaker_b=1) -> Гипер-ретро Николай 125%!
+        - speaker_weights = {0: 0.5, 1: 0.5} или {1: 2.0} -> векторная арифметика спикеров
+          (по аналогии с Uberduck speaker_weighting: avg + sum(w_i * (emb_i - avg)))!
         """
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -205,12 +209,22 @@ class FrankensteinTTS(nn.Module):
         h_enriched = self.variance.add_pitch_energy(h_text, f0_mod, energy, text_mask)
         h_frame = torch.matmul(h_enriched, attn) * frame_mask
 
-        spk_a = self.timbre_emb(torch.full((b,), speaker_id, dtype=torch.long, device=device))
-        if morph_speaker_b is not None and abs(morph_alpha) > 1e-6:
-            spk_b = self.timbre_emb(torch.full((b,), morph_speaker_b, dtype=torch.long, device=device))
-            timbre_vec = (1.0 - morph_alpha) * spk_a + morph_alpha * spk_b
+        if speaker_weights:
+            base_ids = sorted(set(active_speaker_ids or list(speaker_weights.keys()) or [0, 1]))
+            base_embs = self.timbre_emb(torch.tensor(base_ids, dtype=torch.long, device=device))
+            avg_emb = base_embs.mean(dim=0, keepdim=True)
+            mixed_offset = torch.zeros_like(avg_emb)
+            for sid, weight in speaker_weights.items():
+                emb_i = self.timbre_emb(torch.tensor([int(sid)], dtype=torch.long, device=device))
+                mixed_offset = mixed_offset + float(weight) * (emb_i - avg_emb)
+            timbre_vec = (avg_emb + mixed_offset).expand(b, -1)
         else:
-            timbre_vec = spk_a
+            spk_a = self.timbre_emb(torch.full((b,), speaker_id, dtype=torch.long, device=device))
+            if morph_speaker_b is not None and abs(morph_alpha) > 1e-6:
+                spk_b = self.timbre_emb(torch.full((b,), morph_speaker_b, dtype=torch.long, device=device))
+                timbre_vec = (1.0 - morph_alpha) * spk_a + morph_alpha * spk_b
+            else:
+                timbre_vec = spk_a
 
         bw_vec = self.bw_emb(torch.full((b,), bw_id, dtype=torch.long, device=device))
         timbre_bw_vec = timbre_vec + bw_vec

@@ -129,6 +129,22 @@ def synthesize_with_onnx(onnx_acoustic: str, text: str, vocoder: ModularVocoderB
     return vocoder.decode(log_mel)
 
 
+def finalize_checkpoint(ckpt_path: str, out_path: str):
+    """Сохраняет облегчённый .pt без optimizer/scaler (как Finalize в Uberduck-пайплайне)."""
+    import torch
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    slim = {
+        "step": ckpt.get("step", 0),
+        "config": ckpt.get("config", {}),
+        "model": ckpt["model"],
+    }
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(slim, out_path)
+    src_mb = Path(ckpt_path).stat().st_size / (1024 * 1024)
+    dst_mb = Path(out_path).stat().st_size / (1024 * 1024)
+    print(f"[FINALIZE] {out_path} сохранён ({src_mb:.1f} МБ -> {dst_mb:.1f} МБ без optimizer/scaler)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Экспорт Франкенштейна в ONNX и синтез речи на CPU")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -136,6 +152,10 @@ def main():
     p_exp = sub.add_parser("export", help="Конвертировать чекпоинт PyTorch в ONNX")
     p_exp.add_argument("--ckpt", required=True)
     p_exp.add_argument("--out", default="frankenstein_acoustic.onnx")
+
+    p_fin = sub.add_parser("finalize", help="Сжать чекпоинт .pt для инференса (удалить optimizer/scaler)")
+    p_fin.add_argument("--ckpt", required=True)
+    p_fin.add_argument("--out", default="frankenstein_finalized.pt")
 
     p_say = sub.add_parser("say", help="Озвучить фразу или весь benchmark_ru_50.txt через ONNX на CPU")
     p_say.add_argument("--onnx", required=True, help="Путь к frankenstein_acoustic.onnx")
@@ -152,6 +172,8 @@ def main():
     args = ap.parse_args()
     if args.cmd == "export":
         export_checkpoint_to_onnx(args.ckpt, args.out)
+    elif args.cmd == "finalize":
+        finalize_checkpoint(args.ckpt, args.out)
     elif args.cmd == "say":
         cfg = FrankensteinConfig()
         voc = ModularVocoderBridge(args.vocoder_onnx, cfg)

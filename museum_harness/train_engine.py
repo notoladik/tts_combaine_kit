@@ -22,7 +22,13 @@ import argparse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from museum_harness.coqui_museum_runner import MUSEUM_MODELS, build_coqui_config
+from museum_harness.coqui_museum_runner import (
+    MUSEUM_MODELS,
+    MUSEUM_VOCODERS,
+    build_coqui_config,
+    build_coqui_vocoder_config,
+)
+from frankenstein_engine.config import VOCAB_SYMBOLS
 from museum_harness.standalone_runners import (
     export_classic_filelists,
     export_piper_metadata,
@@ -35,11 +41,23 @@ AVAILABLE_ENGINES = [
     "frankenstein",
     "frankenstein_finetune",
     *[f"coqui:{k}" for k in MUSEUM_MODELS.keys()],
+    *[f"coqui_vocoder:{k}" for k in MUSEUM_VOCODERS.keys()],
     "legacy:glow_tts",
     "legacy:vits_orig",
+    "legacy:vits2",
+    "legacy:tacotron1_keithito",
     "legacy:tacotron2_nvidia",
     "legacy:forward_tacotron",
+    "legacy:fastspeech2_ming",
+    "legacy:grad_tts",
+    "legacy:styletts2",
+    "legacy:dc_tts",
     "legacy:hifi_gan",
+    "legacy:parallel_wavegan",
+    "legacy:waveglow",
+    "legacy:istftnet",
+    "legacy:lpcnet",
+    "vocoder:vocos",
     "piper",
     "matcha_tts",
 ]
@@ -56,6 +74,8 @@ def run_frankenstein(args):
         "--data-root", args.data_root,
         "--ckpt-dir", str(Path(args.drive_dir) / "checkpoints"),
         "--batch-size", str(args.batch_size),
+        "--lr", str(args.lr),
+        "--start-from", args.start_from,
         "--max-steps", str(args.max_steps),
         "--nikolai-warmup-steps", str(args.warmup_steps),
         "--warmup-speaker-id", str(args.warmup_speaker_id),
@@ -63,6 +83,10 @@ def run_frankenstein(args):
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
+    if args.scale_lr_by_batch:
+        cmd.append("--scale-lr-by-batch")
+    if args.lr_decay:
+        cmd.extend(["--lr-decay", "--lr-decay-horizon", str(args.lr_decay_horizon)])
     _run(cmd)
 
 
@@ -115,6 +139,37 @@ def run_coqui(arch: str, args):
         _run([sys.executable, "-m", "TTS.bin.train_tts", "--config_path", str(cfg_path)])
 
 
+def run_coqui_vocoder(voc_key: str, args):
+    if voc_key not in MUSEUM_VOCODERS:
+        raise ValueError(f"Неизвестный вокодер Coqui: {voc_key}. Доступно: {list(MUSEUM_VOCODERS)}")
+    try:
+        import TTS  # noqa: F401
+    except ImportError:
+        print("[Coqui] Устанавливаем coqui-tts...")
+        _run([sys.executable, "-m", "pip", "install", "-q", "coqui-tts"])
+
+    runs_root = Path(args.drive_dir) / "museum_runs"
+    voc_dir = runs_root / f"vocoder_{voc_key}"
+    voc_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = build_coqui_vocoder_config(voc_key, args.data_root, str(runs_root))
+    cfg["batch_size"] = min(args.batch_size, 32)
+    cfg["save_step"] = args.save_every
+    cfg_path = voc_dir / "vocoder_config_generated.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    existing_runs = sorted(
+        [p for p in voc_dir.iterdir() if p.is_dir() and (p / "config.json").exists()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if existing_runs:
+        print(f"[Coqui Vocoder автоподхват] Продолжаем из {existing_runs[0]}")
+        _run([sys.executable, "-m", "TTS.bin.train_vocoder", "--continue_path", str(existing_runs[0])])
+    else:
+        _run([sys.executable, "-m", "TTS.bin.train_vocoder", "--config_path", str(cfg_path)])
+
+
 def _ensure_legacy_repo(repo_key: str, dest_root: Path, fork_owner: str = "") -> Path:
     dest = dest_root / repo_key
     if not dest.exists():
@@ -145,14 +200,24 @@ def run_legacy(repo_key: str, args):
     local_cfg = run_out / "canonical_config.json"
     local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    spk_tag = args.legacy_speaker if args.legacy_speaker in ("denis", "nikolai") else "denis"
     if repo_key == "vits_orig":
         _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
     elif repo_key == "glow_tts":
         _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
     elif repo_key == "tacotron2_nvidia":
+        # Патчим английский ARPAbet-словарь NVIDIA/tacotron2 под наш канонический IPA-алфавит (140 символов)
+        sym_file = repo_dir / "text" / "symbols.py"
+        if sym_file.exists():
+            chars_only = [s for s in VOCAB_SYMBOLS if len(s) == 1]
+            sym_file.write_text(
+                f"symbols = {chars_only!r}\n",
+                encoding="utf-8",
+            )
         hparams = (
-            f"training_files={cfg_out / 'train_single_denis.txt'},"
-            f"validation_files={cfg_out / 'val_single_denis.txt'},"
+            f"training_files={cfg_out / f'train_single_{spk_tag}.txt'},"
+            f"validation_files={cfg_out / f'val_single_{spk_tag}.txt'},"
+            f"text_cleaners=['basic_cleaners'],"
             f"batch_size={min(args.batch_size, 16)},iters_per_checkpoint={args.save_every}"
         )
         _run([
@@ -161,17 +226,97 @@ def run_legacy(repo_key: str, args):
             f"--log_directory={run_out / 'logs'}",
             f"--hparams={hparams}",
         ], cwd=repo_dir)
-    elif repo_key == "hifi_gan":
+    elif repo_key in ("hifi_gan", "istftnet"):
+        # jik876/hifi-gan требует --config и имена файлов БЕЗ расширения .wav относительно --input_wavs_dir
+        for split in ("train", "val"):
+            raw_lines = (cfg_out / f"{split}_single_{spk_tag}.txt").read_text(encoding="utf-8").splitlines()
+            stems = [f"{Path(l.split('|', 1)[0]).stem}|{l.split('|', 1)[1]}" for l in raw_lines if "|" in l]
+            (run_out / f"hifigan_{split}.txt").write_text("\n".join(stems) + "\n", encoding="utf-8")
+        cfg_cand = repo_dir / "config_v1.json"
+        if not cfg_cand.exists():
+            cands = sorted(repo_dir.glob("config*.json"))
+            cfg_cand = cands[0] if cands else cfg_cand
         _run([
             sys.executable, "train.py",
-            "--input_training_file", str(cfg_out / "train_single_denis.txt"),
-            "--input_validation_file", str(cfg_out / "val_single_denis.txt"),
+            "--config", str(cfg_cand),
+            "--input_wavs_dir", str(ds_root / "wavs"),
+            "--input_training_file", str(run_out / "hifigan_train.txt"),
+            "--input_validation_file", str(run_out / "hifigan_val.txt"),
             "--checkpoint_path", str(run_out),
+            "--checkpoint_interval", str(args.save_every),
         ], cwd=repo_dir)
+    elif repo_key == "parallel_wavegan":
+        _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
+        pwg_wavs_train = [line.split("|", 1)[0] for line in (cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+        pwg_wavs_val = [line.split("|", 1)[0] for line in (cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+        (run_out / "train_wavs.scp").write_text("\n".join(f"{Path(p).stem} {p}" for p in pwg_wavs_train) + "\n", encoding="utf-8")
+        (run_out / "val_wavs.scp").write_text("\n".join(f"{Path(p).stem} {p}" for p in pwg_wavs_val) + "\n", encoding="utf-8")
+        arch_yaml_candidates = list((repo_dir / "egs").rglob(f"*{args.vocoder_arch}*.yaml"))
+        cfg_yaml = arch_yaml_candidates[0] if arch_yaml_candidates else (cfg_out / "pwg_canonical_audio.yaml")
+        dump_dir = Path("/content/pwg_dump") if Path("/content").exists() else (run_out / "dump")
+        _run([
+            "parallel-wavegan-preprocess",
+            "--config", str(cfg_yaml),
+            "--scp", str(run_out / "train_wavs.scp"),
+            "--dumpdir", str(dump_dir / "train"),
+        ])
+        _run([
+            "parallel-wavegan-preprocess",
+            "--config", str(cfg_yaml),
+            "--scp", str(run_out / "val_wavs.scp"),
+            "--dumpdir", str(dump_dir / "val"),
+        ])
+        _run([
+            "parallel-wavegan-train",
+            "--config", str(cfg_yaml),
+            "--train-dumpdir", str(dump_dir / "train"),
+            "--dev-dumpdir", str(dump_dir / "val"),
+            "--outdir", str(run_out),
+        ])
+    elif repo_key == "dc_tts":
+        rows = [l.split("|") for l in (cfg_out / f"train_single_{spk_tag}.txt").read_text(encoding="utf-8").splitlines() if "|" in l]
+        transcript_lines = [f"{Path(w).name}|{txt}|{txt}" for w, txt in rows]
+        (run_out / "transcript.csv").write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
+        print(f"[DC-TTS] Репо пропатчено в {repo_dir}, transcript.csv готов в {run_out / 'transcript.csv'}.")
     elif repo_key == "forward_tacotron":
         print(f"[INFO] Репо {repo_key} склонировано и пропатчено в {repo_dir}.")
         print("Запусти препроцессинг и обучение внутри папки:")
         print(f"  cd {repo_dir} && python3 preprocess.py && python3 train_forward.py")
+    else:
+        print(f"[LEGACY READY] Репозиторий {repo_key} склонирован и пропатчен в {repo_dir}.")
+        print(f"Канонические списки IPA лежат в {cfg_out}, папка под веса на Диске: {run_out}")
+
+
+def run_vocos_train(args):
+    """Подготовка конфига и списка файлов для обучения лёгкого iSTFT-вокодера Vocos (22050 Гц, 80 мел)."""
+    _run([sys.executable, "-m", "pip", "install", "-q", "vocos"])
+    ds_root = Path(args.data_root)
+    cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
+    export_classic_filelists(ds_root, cfg_out)
+
+    run_out = Path(args.drive_dir) / "museum_runs" / "vocos"
+    run_out.mkdir(parents=True, exist_ok=True)
+    for split in ("train", "val"):
+        src = cfg_out / f"{split}_multispeaker_ipa.txt"
+        wavs = [l.split("|", 1)[0] for l in src.read_text(encoding="utf-8").splitlines() if l.strip()]
+        (run_out / f"filelist_{split}.txt").write_text("\n".join(wavs) + "\n", encoding="utf-8")
+
+    vocos_cfg = {
+        "sample_rate": 22050,
+        "n_fft": 1024,
+        "hop_length": 256,
+        "n_mels": 80,
+        "f_min": 0.0,
+        "f_max": 11025.0,
+        "filelist_train": str(run_out / "filelist_train.txt"),
+        "filelist_val": str(run_out / "filelist_val.txt"),
+        "output_dir": str(run_out),
+        "batch_size": min(args.batch_size, 16),
+    }
+    cfg_path = run_out / "vocos_canonical.json"
+    cfg_path.write_text(json.dumps(vocos_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"[Vocos] Списки WAV и канонический конфиг 22.05 кГц сохранены в {cfg_path}.")
+    print("Для обучения полного Vocos клонируй https://github.com/gemelo-ai/vocos и передай filelist_train/filelist_val.")
 
 
 def run_modern_standalone(target: str, args):
@@ -201,6 +346,12 @@ def main():
     ap.add_argument("--drive-dir", default="/content/drive/MyDrive/tts_frankenstein")
     ap.add_argument("--data-root", default="/content/local_data/dataset")
     ap.add_argument("--batch-size", type=int, default=24)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--scale-lr-by-batch", action="store_true")
+    ap.add_argument("--lr-decay", action="store_true")
+    ap.add_argument("--lr-decay-horizon", type=int, default=80000)
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
+    ap.add_argument("--prepare-only", action="store_true", help="Только подготовить конфиги/репозитории без старта обучения")
     ap.add_argument("--max-steps", type=int, default=80000)
     ap.add_argument("--warmup-steps", type=int, default=2000)
     ap.add_argument("--warmup-speaker-id", type=int, default=1)
@@ -208,6 +359,8 @@ def main():
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--fork-owner", default="", help="GitHub логин для клонирования своих форков (например, notoladik)")
+    ap.add_argument("--legacy-speaker", default="denis", choices=["denis", "nikolai"], help="Диктор для однодикторных legacy-моделей")
+    ap.add_argument("--vocoder-arch", default="parallel_wavegan.v1", help="Вариант архитектуры для ParallelWaveGAN")
     # Параметры быстрого файнтюна нового голоса
     ap.add_argument("--base-ckpt", default="")
     ap.add_argument("--new-manifest", default="")
@@ -216,14 +369,30 @@ def main():
     args = ap.parse_args()
 
     eng = args.engine
+    if args.prepare_only:
+        ds_root = Path(args.data_root)
+        cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
+        export_classic_filelists(ds_root, cfg_out)
+        export_piper_metadata(ds_root, cfg_out)
+        export_pwg_vocoder_config(cfg_out)
+        if eng.startswith("legacy:"):
+            legacy_root = Path("/content/legacy_repos") if Path("/content").exists() else Path("legacy_museum_repos")
+            _ensure_legacy_repo(eng.split(":", 1)[1], legacy_root, args.fork_owner)
+        print(f"[PREPARE ONLY] Конфиги/репозитории для {eng} готовы в {cfg_out}.")
+        return
+
     if eng == "frankenstein":
         run_frankenstein(args)
     elif eng == "frankenstein_finetune":
         run_frankenstein_finetune(args)
     elif eng.startswith("coqui:"):
         run_coqui(eng.split(":", 1)[1], args)
+    elif eng.startswith("coqui_vocoder:"):
+        run_coqui_vocoder(eng.split(":", 1)[1], args)
     elif eng.startswith("legacy:"):
         run_legacy(eng.split(":", 1)[1], args)
+    elif eng == "vocoder:vocos":
+        run_vocos_train(args)
     elif eng in ("piper", "matcha_tts"):
         run_modern_standalone(eng, args)
 

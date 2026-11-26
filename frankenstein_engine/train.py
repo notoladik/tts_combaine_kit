@@ -10,6 +10,10 @@ train.py — Основной цикл обучения мультиспикер
 - Автоотрисовка сравнительной мел-спектрограммы и матрицы внимания в PNG каждые `--eval-every` шагов.
 """
 
+import os
+import math
+import shutil
+import tempfile
 import argparse
 from dataclasses import asdict
 from pathlib import Path
@@ -21,29 +25,50 @@ from torch.utils.data import DataLoader
 from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler, precompute_features
 from .model import FrankensteinTTS
+from .vocoder_bridge import mel_to_wav_griffin_lim
+
+
+def _safe_copy_to_drive(stage_file: Path, dst_file: Path):
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(str(stage_file), str(dst_file))
+    try:
+        with open(dst_file, "rb+") as f:
+            os.fsync(f.fileno())
+    except OSError:
+        pass
 
 
 def save_checkpoint_rotated(ckpt_dir: Path, step: int, model: FrankensteinTTS,
-                            optimizer: torch.optim.Optimizer, scaler, keep_milestones: int = 3):
+                            optimizer: torch.optim.Optimizer, scaler,
+                            keep_milestones: int = 3, is_best: bool = False,
+                            best_val_loss: float = float("inf")):
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "step": step,
+        "best_val_loss": best_val_loss,
         "config": asdict(model.cfg),
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scaler": scaler.state_dict() if scaler is not None else None,
     }
-    tmp_latest = ckpt_dir / "latest.pt.tmp"
-    latest = ckpt_dir / "latest.pt"
-    torch.save(payload, str(tmp_latest))
-    tmp_latest.replace(latest)
+    # Пишем сначала на локальный SSD (/tmp), а затем копируем цельным файлом в Google Drive FUSE,
+    # чтобы rename 233-мегабайтного .tmp не подвешивал фоновую выгрузку Drive!
+    stage_dir = Path("/tmp") if Path("/tmp").exists() else Path(tempfile.gettempdir())
+    stage_pt = stage_dir / "frankenstein_ckpt_stage.pt"
+    torch.save(payload, str(stage_pt))
 
-    if step % 5000 == 0:
+    _safe_copy_to_drive(stage_pt, ckpt_dir / "latest.pt")
+
+    if is_best:
+        _safe_copy_to_drive(stage_pt, ckpt_dir / "best_val.pt")
+
+    if step > 0 and step % 5000 == 0:
         mile = ckpt_dir / f"step_{step:07d}.pt"
-        torch.save(payload, str(mile))
+        _safe_copy_to_drive(stage_pt, mile)
         miles = sorted(ckpt_dir.glob("step_*.pt"))
         for old in miles[:-keep_milestones]:
             old.unlink(missing_ok=True)
+    stage_pt.unlink(missing_ok=True)
 
 
 def save_preview_plot(out_png: Path, target_mel: np.ndarray, pred_mel: np.ndarray,
@@ -62,7 +87,7 @@ def save_preview_plot(out_png: Path, target_mel: np.ndarray, pred_mel: np.ndarra
 
     axes[1].imshow(pred_mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
     axes[1].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
-    axes[1].set_title("Предсказанный мел (пунктир = 7.2 кГц)")
+    axes[1].set_title("Предсказанный мел (пунктир = срез)")
 
     axes[2].imshow(attn, origin="lower", aspect="auto", cmap="viridis")
     axes[2].set_title("Диагональ MAS (фонемы × кадры)")
@@ -73,12 +98,29 @@ def save_preview_plot(out_png: Path, target_mel: np.ndarray, pred_mel: np.ndarra
     plt.close(fig)
 
 
+def compute_lr_for_step(base_lr: float, step: int, max_steps: int, use_decay: bool) -> float:
+    if not use_decay or max_steps <= 1:
+        return base_lr
+    decay_start = int(0.4 * max_steps)
+    if step <= decay_start:
+        return base_lr
+    progress = min(1.0, (step - decay_start) / max(1, max_steps - decay_start))
+    min_lr = base_lr * 0.1
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Обучение мультиспикерного Франкенштейна (Денис + Николай)")
     ap.add_argument("--data-root", required=True, help="Папка распакованного датасета на SSD (/content/local_data/dataset)")
     ap.add_argument("--ckpt-dir", required=True, help="Папка чекпоинтов на Google Drive")
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--scale-lr-by-batch", action="store_true", help="Масштабировать lr * sqrt(batch_size / 24)")
+    ap.add_argument("--lr-decay", action="store_true", help="Плавное косинусное снижение lr во второй половине обучения")
+    ap.add_argument("--lr-decay-horizon", type=int, default=80000,
+                    help="Полный горизонт шагов для косинусного расписания lr (чтобы пауза на 20k не обрушивала lr)")
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"],
+                    help="Откуда продолжать обучение: latest.pt, best_val.pt или с нуля")
     ap.add_argument("--max-steps", type=int, default=80000)
     ap.add_argument("--nikolai-warmup-steps", "--warmup-steps", dest="nikolai_warmup_steps", type=int, default=2000,
                     help="Первые N шагов греть внимание на одном ровном спикере (0 = сразу 50/50)")
@@ -104,8 +146,9 @@ def main():
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
 
+    base_lr = args.lr * ((args.batch_size / 24.0) ** 0.5) if args.scale_lr_by_batch else args.lr
     model = FrankensteinTTS(cfg).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=base_lr, betas=(0.8, 0.99), weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     tb_writer = None
@@ -116,88 +159,136 @@ def main():
         pass
 
     step = 0
-    latest_path = ckpt_dir / "latest.pt"
-    if latest_path.exists():
-        ckpt = torch.load(str(latest_path), map_location=device, weights_only=False)
+    best_val_loss = float("inf")
+    resume_path = None
+    if args.start_from == "best_val" and (ckpt_dir / "best_val.pt").exists():
+        resume_path = ckpt_dir / "best_val.pt"
+    elif args.start_from == "latest" and (ckpt_dir / "latest.pt").exists():
+        resume_path = ckpt_dir / "latest.pt"
+
+    if resume_path is not None:
+        ckpt = torch.load(str(resume_path), map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"], strict=True)
-        optimizer.load_state_dict(ckpt["optimizer"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
         if ckpt.get("scaler") and use_amp:
             scaler.load_state_dict(ckpt["scaler"])
-        step = int(ckpt["step"])
-        print(f"[АВТОПОДХВАТ] Продолжаем с шага {step} из {latest_path}")
+        step = int(ckpt.get("step", 0))
+        best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        print(f"[АВТОПОДХВАТ] Продолжаем с шага {step} из {resume_path} (base_lr={base_lr:.6g}, best_val={best_val_loss:.4f})")
+    else:
+        print(f"[СТАРТ] Обучение с шага 0 (start_from={args.start_from}, base_lr={base_lr:.6g})")
 
     has_warmup_spk = any(r["speaker_id"] == args.warmup_speaker_id for r in train_ds.rows)
 
-    while step < args.max_steps:
-        in_warmup = has_warmup_spk and (step < args.nikolai_warmup_steps)
-        sampler = build_balanced_sampler(train_ds, only_speaker=args.warmup_speaker_id if in_warmup else None)
-        loader = DataLoader(
-            train_ds,
-            batch_size=args.batch_size,
-            sampler=sampler,
-            num_workers=2,
-            pin_memory=use_amp,
-            collate_fn=collate_tts_batch,
-            drop_last=(len(train_ds) >= args.batch_size),
-        )
+    decay_horizon = max(args.max_steps, args.lr_decay_horizon)
+    try:
+        while step < args.max_steps:
+            in_warmup = has_warmup_spk and (step < args.nikolai_warmup_steps)
+            sampler = build_balanced_sampler(train_ds, only_speaker=args.warmup_speaker_id if in_warmup else None)
+            loader = DataLoader(
+                train_ds,
+                batch_size=args.batch_size,
+                sampler=sampler,
+                num_workers=2,
+                pin_memory=use_amp,
+                collate_fn=collate_tts_batch,
+                drop_last=(len(train_ds) >= args.batch_size),
+            )
 
-        for batch in loader:
-            if step >= args.max_steps:
-                break
-            model.train()
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
+            for batch in loader:
+                if step >= args.max_steps:
+                    break
+                cur_lr = compute_lr_for_step(base_lr, step, decay_horizon, args.lr_decay)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = cur_lr
 
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model.forward_train(
-                    **batch,
-                    use_flow=(step >= args.flow_start_step),
-                )
-                loss = out["loss"]
+                model.train()
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                optimizer.zero_grad(set_to_none=True)
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-            scaler.step(optimizer)
-            scaler.update()
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    out = model.forward_train(
+                        **batch,
+                        use_flow=(step >= args.flow_start_step),
+                    )
+                    loss = out["loss"]
 
-            step += 1
-            if step % 50 == 0:
-                print(
-                    f"[шаг {step:06d}] loss={float(loss):.4f} | mel={float(out['mel_post']):.4f} "
-                    f"| dur={float(out['dur']):.4f} | f0={float(out['f0']):.4f} | flow={float(out['flow']):.4f}"
-                )
-                if tb_writer is not None:
-                    tb_writer.add_scalar("train/loss", float(loss), step)
-                    tb_writer.add_scalar("train/mel_post", float(out["mel_post"]), step)
-                    tb_writer.add_scalar("train/mel_coarse", float(out["mel_coarse"]), step)
-                    tb_writer.add_scalar("train/prior", float(out["prior"]), step)
-                    tb_writer.add_scalar("train/dur", float(out["dur"]), step)
-                    tb_writer.add_scalar("train/f0", float(out["f0"]), step)
-                    tb_writer.add_scalar("train/flow", float(out["flow"]), step)
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                scaler.step(optimizer)
+                scaler.update()
 
-            if step % args.eval_every == 0 and len(val_ds) > 0:
-                model.eval()
-                sample = collate_tts_batch([val_ds[0]])
-                sample = {k: v.to(device) for k, v in sample.items()}
-                with torch.no_grad():
-                    v_out = model.forward_train(**sample, use_flow=(step >= args.flow_start_step))
-                save_preview_plot(
-                    ckpt_dir / "previews" / f"preview_step_{step:06d}.png",
-                    sample["target_mel"][0].cpu().numpy(),
-                    v_out["pred_mel"][0].cpu().numpy(),
-                    v_out["attn"][0].cpu().numpy(),
-                    model.retro_cutoff_bin,
-                    step,
-                )
+                step += 1
+                if step % 50 == 0:
+                    print(
+                        f"[шаг {step:06d}] loss={float(loss):.4f} | mel={float(out['mel_post']):.4f} "
+                        f"| dur={float(out['dur']):.4f} | f0={float(out['f0']):.4f} | flow={float(out['flow']):.4f} | lr={cur_lr:.2e}"
+                    )
+                    if tb_writer is not None:
+                        tb_writer.add_scalar("train/loss", float(loss), step)
+                        tb_writer.add_scalar("train/mel_post", float(out["mel_post"]), step)
+                        tb_writer.add_scalar("train/mel_coarse", float(out["mel_coarse"]), step)
+                        tb_writer.add_scalar("train/prior", float(out["prior"]), step)
+                        tb_writer.add_scalar("train/dur", float(out["dur"]), step)
+                        tb_writer.add_scalar("train/f0", float(out["f0"]), step)
+                        tb_writer.add_scalar("train/flow", float(out["flow"]), step)
+                        tb_writer.add_scalar("train/lr", cur_lr, step)
 
-            if step % args.save_every == 0:
-                save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler)
+                is_best = False
+                if step % args.eval_every == 0 and len(val_ds) > 0:
+                    model.eval()
+                    val_losses, val_mels = [], []
+                    val_limit = min(len(val_ds), 16)
+                    with torch.no_grad():
+                        for vi in range(0, val_limit, min(args.batch_size, 8)):
+                            vb = collate_tts_batch([val_ds[j] for j in range(vi, min(val_limit, vi + min(args.batch_size, 8)))])
+                            vb = {k: v.to(device) for k, v in vb.items()}
+                            vo = model.forward_train(**vb, use_flow=(step >= args.flow_start_step))
+                            val_losses.append(float(vo["loss"]))
+                            val_mels.append(float(vo["mel_post"]))
+                        sample = collate_tts_batch([val_ds[0]])
+                        sample = {k: v.to(device) for k, v in sample.items()}
+                        v_out = model.forward_train(**sample, use_flow=(step >= args.flow_start_step))
 
-    save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler)
+                    mean_val_loss = float(np.mean(val_losses))
+                    is_best = mean_val_loss < best_val_loss
+                    if is_best:
+                        best_val_loss = mean_val_loss
+                        print(f"[BEST VAL] Новый минимум val_loss={best_val_loss:.4f} на шаге {step} -> best_val.pt")
+
+                    pred_mel_np = v_out["pred_mel"][0].cpu().numpy()
+                    attn_np = v_out["attn"][0].cpu().numpy()
+                    preview_png = ckpt_dir / "previews" / f"preview_step_{step:06d}.png"
+                    save_preview_plot(
+                        preview_png,
+                        sample["target_mel"][0].cpu().numpy(),
+                        pred_mel_np,
+                        attn_np,
+                        model.retro_cutoff_bin,
+                        step,
+                    )
+                    if tb_writer is not None:
+                        tb_writer.add_scalar("val/loss", mean_val_loss, step)
+                        tb_writer.add_scalar("val/mel_post", float(np.mean(val_mels)), step)
+                        try:
+                            wav_preview = mel_to_wav_griffin_lim(pred_mel_np, cfg, n_iter=24)
+                            tb_writer.add_audio("val/sample_audio", wav_preview[None, :], step, sample_rate=cfg.sample_rate)
+                            tb_writer.add_image("val/attn", attn_np[None, :, :], step)
+                        except Exception:
+                            pass
+
+                if step % args.save_every == 0 or is_best:
+                    save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler,
+                                            is_best=is_best, best_val_loss=best_val_loss)
+    except KeyboardInterrupt:
+        print(f"\n[ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt перед выходом...")
+
+    save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler, best_val_loss=best_val_loss)
     if tb_writer is not None:
         tb_writer.close()
-    print(f"[ГОТОВО] Обучение завершено на шаге {step}. Чекпоинт в {ckpt_dir / 'latest.pt'}")
+    print(f"[ГОТОВО] Чекпоинт шага {step} сохранён в {ckpt_dir / 'latest.pt'}")
 
 
 if __name__ == "__main__":

@@ -5,8 +5,13 @@ numba>=0.58
 onnx>=1.15
 onnxruntime>=1.17
 matplotlib>=3.7
+gdown>=5.0
 
-# Опциональные комбайны для музейной полки (ставь только тот, который хочешь пощупать сегодня):
+# Опциональные комбайны и вокодеры для музейной полки (ставь только то, что нужно):
+# bigvgan                # готовый студийный вокодер NVIDIA BigVGAN v2 (22050 Гц, 80 мел, hop=256)
+# pyworld                # классический параметрический ретро-вокодер WORLD
+# vocos                  # быстрый iSTFT-вокодер (charactr/vocos) под CPU и Colab
+# silero-stress          # авторасстановка ударений `+` для кастомного текста
 # coqui-tts              # сразу 6 ретро-архитектур: Tacotron2-DDC, Glow-TTS, FastPitch, OverFlow, SpeedySpeech, VITS
 # piper-tts              # или клон https://github.com/OHF-Voice/piper1-gpl для чистого Piper VITS -> ONNX
 # matcha-tts             # лёгкий Flow-Matching наследник Grad-TTS

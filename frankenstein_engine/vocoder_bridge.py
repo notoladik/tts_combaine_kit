@@ -2,17 +2,54 @@
 """
 vocoder_bridge.py — Мост вокодеров для «Музея» и «Франкенштейна» (22050 Гц, 80 мел-каналов, hop=256).
 
-Поддерживает 3 режима:
-1. ONNX-вокодер (HiFi-GAN / Vocos в `.onnx`) — летает на домашнем CPU (i5-3570) без видеокарты;
-2. PyTorch Vocos / Coqui HiFi-GAN в Google Colab;
-3. Встроенный офлайн Griffin-Lim (0 внешних весов и 0 интернета — удобно для мгновенной проверки спектра!).
+Поддерживает 6 режимов (согласно 01_engines_and_vocoders_matrix.txt):
+1. `bigvgan_pt` — готовый студийный `nvidia/bigvgan_v2_22khz_80band_256x` (совпадает 1-в-1 с 22050 Гц / 80 мел / hop=256!);
+2. `onnx` — ONNX-вокодер (Vocos / HiFi-GAN v1-v3 / ParallelWaveGAN / MelGAN в `.onnx`) — летает на домашнем CPU;
+3. `hifigan_pt` — PyTorch HiFi-GAN (`jik876/hifi-gan`, чекпоинт `.pt`/`g_...` + `config.json` локально, с Google Drive ID или URL);
+4. `vocos_pt` — PyTorch Vocos (`charactr/vocos`, ConvNeXt -> прямой iSTFT без шахматных артефактов);
+5. `world` — классический параметрический вокодер `WORLD` (`pyworld`) для ретро-звучания в духе раннего RHVoice;
+6. `griffin_lim` — встроенный офлайн Fast Griffin-Lim (0 внешних весов и 0 интернета!).
 """
 
+import json
+import urllib.request
 from pathlib import Path
 from typing import Optional
 import numpy as np
 from .config import FrankensteinConfig
 from .mel_and_mask import build_mel_basis
+
+
+def resolve_remote_or_local_file(source: str, cache_dir: Path, default_name: str) -> Path:
+    """
+    Принимает локальный путь, URL (http/https) или Google Drive ID (как в Colab-пайплайнах)
+    и возвращает путь к локальному файлу, скачивая при необходимости.
+    """
+    src = source.strip()
+    local_p = Path(src)
+    if local_p.exists():
+        return local_p
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / default_name
+    if target.exists() and target.stat().st_size > 1024:
+        return target
+
+    if src.startswith(("http://", "https://")):
+        if "drive.google.com" in src:
+            import gdown
+            gdown.download(src, str(target), fuzzy=True, quiet=False)
+        else:
+            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                target.write_bytes(resp.read())
+    else:
+        import gdown
+        gdown.download(f"https://drive.google.com/uc?id={src}", str(target), quiet=False)
+
+    if not target.exists():
+        raise FileNotFoundError(f"Не удалось получить файл вокодера: {source}")
+    return target
 
 
 def mel_to_wav_griffin_lim(log_mel: np.ndarray, cfg: Optional[FrankensteinConfig] = None, n_iter: int = 32) -> np.ndarray:
@@ -68,15 +105,205 @@ def mel_to_wav_griffin_lim(log_mel: np.ndarray, cfg: Optional[FrankensteinConfig
     return wav.astype(np.float32)
 
 
-class ModularVocoderBridge:
-    """Единая обёртка: ONNX HiFi-GAN/Vocos -> PyTorch HiFi-GAN -> автономный Fast Griffin-Lim."""
+def mel_to_wav_world(log_mel: np.ndarray, cfg: Optional[FrankensteinConfig] = None) -> np.ndarray:
+    """
+    Классический параметрический ретро-синтез (F0 + AP + SP) через WORLD (`pyworld`).
+    Восстанавливает черновую волну через быстрый Griffin-Lim, снимает F0/AP/SP и синтезирует
+    характерный «ламповый» параметрический звук в духе раннего RHVoice.
+    """
+    try:
+        import pyworld as pw
+    except ImportError as exc:
+        raise RuntimeError("Для режима WORLD установи пакет: pip install pyworld") from exc
 
-    def __init__(self, onnx_path: Optional[str] = None, cfg: Optional[FrankensteinConfig] = None):
+    if cfg is None:
+        cfg = FrankensteinConfig()
+    rough = mel_to_wav_griffin_lim(log_mel, cfg, n_iter=16).astype(np.float64)
+    sr = cfg.sample_rate
+    frame_period = (cfg.hop_length / sr) * 1000.0
+    f0, t = pw.dio(rough, sr, frame_period=frame_period)
+    f0 = pw.stonemask(rough, f0, t, sr)
+    sp = pw.cheaptrick(rough, f0, t, sr, fft_size=cfg.n_fft)
+    ap = pw.d4c(rough, f0, t, sr, fft_size=cfg.n_fft)
+    wav = pw.synthesize(f0, sp, ap, sr, frame_period=frame_period).astype(np.float32)
+    peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+    if peak > 0.95:
+        wav = wav * (0.95 / peak)
+    return wav
+
+
+class ModularVocoderBridge:
+    """
+    Единая обёртка вокодеров:
+    - mode="auto" / onnx_path: ONNX HiFi-GAN/Vocos/PWG -> иначе Fast Griffin-Lim
+    - mode="bigvgan_pt": готовый NVIDIA BigVGAN v2 (22050 Гц, 80 мел, hop=256)
+    - mode="world": параметрический ретро-вокодер WORLD (pyworld)
+    - mode="griffin_lim": всегда автономный Fast Griffin-Lim
+    - mode="hifigan_pt": PyTorch jik876/hifi-gan (локально / Google Drive ID / URL)
+    - mode="vocos_pt": PyTorch charactr/vocos (локальный чекпоинт или HuggingFace repo)
+    """
+
+    def __init__(
+        self,
+        onnx_path: Optional[str] = None,
+        cfg: Optional[FrankensteinConfig] = None,
+        mode: str = "auto",
+        hifigan_ckpt: Optional[str] = None,
+        hifigan_config: Optional[str] = None,
+        hifigan_repo_dir: Optional[str] = None,
+        vocos_ckpt: Optional[str] = None,
+        vocos_config: Optional[str] = None,
+        bigvgan_repo: str = "nvidia/bigvgan_v2_22khz_80band_256x",
+        device: str = "auto",
+    ):
         self.cfg = cfg or FrankensteinConfig()
+        self.mode = mode
         self.ort_sess = None
-        if onnx_path and Path(onnx_path).exists():
+        self.pt_model = None
+        self.pt_kind = None
+        self.pt_device = "cpu"
+
+        if mode in ("griffin_lim", "world"):
+            self.pt_kind = mode
+            return
+
+        if onnx_path and Path(onnx_path).exists() and mode in ("auto", "onnx"):
             import onnxruntime as ort
             self.ort_sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            self.pt_kind = "onnx"
+            return
+
+        if mode == "bigvgan_pt":
+            self._load_bigvgan_pt(bigvgan_repo, device)
+        elif mode == "hifigan_pt" and hifigan_ckpt:
+            self._load_hifigan_pt(hifigan_ckpt, hifigan_config, hifigan_repo_dir, device)
+        elif mode == "vocos_pt":
+            self._load_vocos_pt(vocos_ckpt, vocos_config, device)
+        elif mode == "waveglow_pt":
+            self._load_waveglow_pt(device)
+
+    def _pick_device(self, device: str) -> str:
+        import torch
+        if device == "auto":
+            return "cuda" if torch.cuda.is_available() else "cpu"
+        return device
+
+    def _load_bigvgan_pt(self, repo_id: str, device: str):
+        import sys
+        import subprocess
+        cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
+        try:
+            import bigvgan
+        except ImportError:
+            repo_dir = cache_dir / "BigVGAN"
+            if not repo_dir.exists():
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", "https://github.com/NVIDIA/BigVGAN.git", str(repo_dir)],
+                    check=True,
+                )
+            sys.path.insert(0, str(repo_dir))
+            import bigvgan
+
+        dev = self._pick_device(device)
+        model = bigvgan.BigVGAN.from_pretrained(repo_id.strip() or "nvidia/bigvgan_v2_22khz_80band_256x", use_cuda_kernel=False)
+        model.remove_weight_norm()
+        self.pt_model = model.eval().to(dev)
+        self.pt_kind = "bigvgan_pt"
+        self.pt_device = dev
+
+    def _load_hifigan_pt(
+        self,
+        ckpt_source: str,
+        config_source: Optional[str],
+        repo_dir: Optional[str],
+        device: str,
+    ):
+        import sys
+        import subprocess
+        import torch
+
+        cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
+        ckpt_path = resolve_remote_or_local_file(ckpt_source, cache_dir, "hifigan_generator.pt")
+
+        repo_path = Path(repo_dir) if repo_dir else (cache_dir / "hifi-gan")
+        if not repo_path.exists():
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/jik876/hifi-gan.git", str(repo_path)],
+                check=True,
+            )
+
+        if config_source:
+            cfg_path = resolve_remote_or_local_file(config_source, cache_dir, "hifigan_config.json")
+        else:
+            cfg_path = repo_path / "config_v1.json"
+
+        sys.path.insert(0, str(repo_path))
+        from env import AttrDict
+        from models import Generator
+
+        h = AttrDict(json.loads(cfg_path.read_text(encoding="utf-8")))
+        dev = self._pick_device(device)
+        gen = Generator(h).to(dev)
+        state = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+        gen.load_state_dict(state.get("generator", state))
+        gen.eval()
+        gen.remove_weight_norm()
+        self.pt_model = gen
+        self.pt_kind = "hifigan_pt"
+        self.pt_device = dev
+
+    def _load_vocos_pt(self, ckpt_source: Optional[str], config_source: Optional[str], device: str):
+        import torch
+        from vocos import Vocos
+
+        dev = self._pick_device(device)
+        cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
+        if ckpt_source and config_source:
+            cfg_p = resolve_remote_or_local_file(config_source, cache_dir, "vocos_config.yaml")
+            ckpt_p = resolve_remote_or_local_file(ckpt_source, cache_dir, "vocos_ckpt.pt")
+            model = Vocos.from_hparams(str(cfg_p))
+            raw = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+            model.load_state_dict(raw.get("state_dict", raw), strict=False)
+            self._vocos_is_24k_100 = False
+        else:
+            repo_id = ckpt_source.strip() if ckpt_source else "charactr/vocos-mel-24khz"
+            model = Vocos.from_pretrained(repo_id)
+            in_ch = getattr(getattr(model, "backbone", None), "input_conv", None)
+            self._vocos_is_24k_100 = (getattr(in_ch, "in_channels", 100) == 100)
+        self.pt_model = model.to(dev).eval()
+        self.pt_kind = "vocos_pt"
+        self.pt_device = dev
+
+    def _load_waveglow_pt(self, device: str):
+        import warnings
+        import torch
+        dev = self._pick_device(device)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wg = torch.hub.load("NVIDIA/DeepLearningExamples:torchhub", "nvidia_waveglow", model_math="fp32", pretrained=True)
+        wg = wg.remove_weightnorm(wg).to(dev).eval()
+        self.pt_model = wg
+        self.pt_kind = "waveglow_pt"
+        self.pt_device = dev
+
+    def _convert_80mel22k_to_100mel24k(self, log_mel_2d: np.ndarray) -> np.ndarray:
+        """Адаптирует канонический [80, T] (22.05 кГц) под вход предобученного charactr/vocos-mel-24khz [100, T_24k]."""
+        from scipy.ndimage import zoom
+        b22, _ = build_mel_basis(self.cfg.sample_rate, self.cfg.n_fft, self.cfg.n_mels, self.cfg.fmin, self.cfg.fmax)
+        pinv22 = np.linalg.pinv(b22)  # [513, 80]
+        mag_22 = np.maximum(1e-6, pinv22 @ np.exp(log_mel_2d.astype(np.float32)))  # [513, T]
+
+        # Перекладываем частотную ось 0..11025 Гц в сетку 24 кГц (0..12000 Гц, 513 бинов) и растягиваем кадры 24000/22050
+        freq_ratio = 11025.0 / 12000.0
+        n_bins_24 = int(round(513 * freq_ratio))
+        mag_sub = zoom(mag_22, (n_bins_24 / 513.0, 24000.0 / 22050.0), order=1)
+        mag_24 = np.full((513, mag_sub.shape[1]), 1e-6, dtype=np.float32)
+        mag_24[:n_bins_24, :] = np.maximum(1e-6, mag_sub)
+
+        b24, _ = build_mel_basis(24000, 1024, 100, 0.0, 12000.0)
+        mel_100 = np.maximum(1e-5, b24 @ mag_24)
+        return np.log(mel_100).astype(np.float32)
 
     def decode(self, log_mel_2d: np.ndarray) -> np.ndarray:
         """log_mel_2d: numpy array [80, T_frames] -> 1D float32 audio (22050 Hz)."""
@@ -84,4 +311,32 @@ class ModularVocoderBridge:
             inp_name = self.ort_sess.get_inputs()[0].name
             wav = self.ort_sess.run(None, {inp_name: log_mel_2d[None, :, :].astype(np.float32)})[0]
             return np.squeeze(wav).astype(np.float32)
+
+        if self.pt_model is not None:
+            import torch
+            with torch.no_grad():
+                if self.pt_kind == "vocos_pt" and getattr(self, "_vocos_is_24k_100", False) and log_mel_2d.shape[0] == 80:
+                    from scipy.signal import resample_poly
+                    mel_100 = self._convert_80mel22k_to_100mel24k(log_mel_2d)
+                    mel_t = torch.from_numpy(mel_100[None, :, :]).to(self.pt_device)
+                    wav_24k = self.pt_model.decode(mel_t).squeeze().cpu().numpy()
+                    wav = resample_poly(wav_24k, 147, 160).astype(np.float32)  # 24000 * 147 / 160 == 22050
+                elif self.pt_kind == "waveglow_pt":
+                    # WaveGlow обучен на fmax=8000, но принимает [B, 80, T] при 22050 Гц и hop=256
+                    mel_t = torch.from_numpy(log_mel_2d[None, :, :].astype(np.float32)).to(self.pt_device)
+                    wav = self.pt_model.infer(mel_t, sigma=0.666).squeeze().cpu().numpy()
+                else:
+                    mel_t = torch.from_numpy(log_mel_2d[None, :, :].astype(np.float32)).to(self.pt_device)
+                    if self.pt_kind in ("hifigan_pt", "bigvgan_pt"):
+                        wav = self.pt_model(mel_t).squeeze().cpu().numpy()
+                    else:
+                        wav = self.pt_model.decode(mel_t).squeeze().cpu().numpy()
+            peak = float(np.max(np.abs(wav))) if wav.size else 0.0
+            if peak > 0.98:
+                wav = wav * (0.98 / peak)
+            return wav.astype(np.float32)
+
+        if self.pt_kind == "world":
+            return mel_to_wav_world(log_mel_2d, self.cfg)
+
         return mel_to_wav_griffin_lim(log_mel_2d, self.cfg)

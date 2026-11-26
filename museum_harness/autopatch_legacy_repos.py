@@ -11,12 +11,20 @@ import argparse
 from pathlib import Path
 
 LEGACY_REPOS = {
+    "tacotron1_keithito": "https://github.com/keithito/tacotron.git",
     "tacotron2_nvidia": "https://github.com/NVIDIA/tacotron2.git",
     "glow_tts": "https://github.com/jaywalnut310/glow-tts.git",
     "vits_orig": "https://github.com/jaywalnut310/vits.git",
+    "vits2": "https://github.com/p0p4k/vits2_pytorch.git",
     "forward_tacotron": "https://github.com/as-ideas/ForwardTacotron.git",
+    "fastspeech2_ming": "https://github.com/ming024/FastSpeech2.git",
+    "grad_tts": "https://github.com/huawei-noah/Speech-Backbones.git",
+    "styletts2": "https://github.com/yl4579/StyleTTS2.git",
     "hifi_gan": "https://github.com/jik876/hifi-gan.git",
     "parallel_wavegan": "https://github.com/kan-bayashi/ParallelWaveGAN.git",
+    "waveglow": "https://github.com/NVIDIA/waveglow.git",
+    "istftnet": "https://github.com/rishikksh20/iSTFTNet-pytorch.git",
+    "lpcnet": "https://github.com/xiph/LPCNet.git",
     "dc_tts": "https://github.com/kyubyong/dc_tts.git",
     "piper": "https://github.com/OHF-Voice/piper1-gpl.git",
     "matcha_tts": "https://github.com/shivammehta25/Matcha-TTS.git",
