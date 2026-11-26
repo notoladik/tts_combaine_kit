@@ -229,11 +229,17 @@ def detect_internal_pauses(audio: np.ndarray, sr: int, thr_db: float = -45.0):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Ревизия и очистка датасета Дениса")
-    parser.add_argument("--input", required=True, help="Путь к исходной папке датасета denis")
+    parser = argparse.ArgumentParser(description="Ревизия и очистка любого русского TTS-датасета (по умолчанию Денис)")
+    parser.add_argument("--input", required=True, help="Путь к исходной папке датасета")
     parser.add_argument("--output", required=True, help="Куда сложить очищенный датасет")
+    parser.add_argument("--speaker-id", type=int, default=0, help="Числовой ID спикера (0..63)")
+    parser.add_argument("--speaker-name", default="denis", help="Латинское имя спикера (например, denis, anna, ivan)")
+    parser.add_argument("--prosody-id", type=int, default=None, help="ID стиля просодии (по умолчанию равен speaker-id)")
+    parser.add_argument("--bw-id", type=int, default=-1, help="Полоса: 1=полный 22кГц, 0=узкий <=8кГц, -1=авто по спектру")
     parser.add_argument("--audit-only", action="store_true", help="Только отчёт без записи WAV")
     args = parser.parse_args()
+    prosody_id = args.speaker_id if args.prosody_id is None else args.prosody_id
+    spk_tag = re.sub(r"[^a-zA-Z0-9_]+", "_", args.speaker_name).strip("_") or "voice"
 
     if sf is None or resample_poly is None:
         raise RuntimeError("Установи зависимости: pip install soundfile scipy numpy")
@@ -289,18 +295,22 @@ def main():
             yo_after += 1
 
         pauses_ms = detect_internal_pauses(cleaned, TARGET_SR)
-        out_name = f"denis_{idx:05d}.wav"
+        out_name = f"{spk_tag}_{idx:05d}.wav"
         if not args.audit_only:
             sf.write(str(wav_out_dir / out_name), cleaned, TARGET_SR, subtype="PCM_16")
 
+        auto_bw = 1 if (not rolloffs or np.median(rolloffs) >= 8500.0) else 0
+        bw_val = auto_bw if args.bw_id < 0 else args.bw_id
+
         manifest_rows.append({
-            "id": f"denis_{idx:05d}",
+            "id": f"{spk_tag}_{idx:05d}",
             "wav": f"wavs/{out_name}",
             "raw_text": raw_txt,
             "text": norm_txt,
-            "speaker_id": 0,
-            "prosody_id": 0,
-            "bw_id": 1,
+            "speaker_id": args.speaker_id,
+            "speaker_name": spk_tag,
+            "prosody_id": prosody_id,
+            "bw_id": bw_val,
             "duration": round(dur, 3),
             "internal_pauses_ms": pauses_ms,
         })

@@ -16,7 +16,19 @@ LEGACY_REPOS = {
     "vits_orig": "https://github.com/jaywalnut310/vits.git",
     "forward_tacotron": "https://github.com/as-ideas/ForwardTacotron.git",
     "hifi_gan": "https://github.com/jik876/hifi-gan.git",
+    "parallel_wavegan": "https://github.com/kan-bayashi/ParallelWaveGAN.git",
     "dc_tts": "https://github.com/kyubyong/dc_tts.git",
+    "piper": "https://github.com/OHF-Voice/piper1-gpl.git",
+    "matcha_tts": "https://github.com/shivammehta25/Matcha-TTS.git",
+}
+
+FORK_REPO_NAMES = {
+    "tacotron2_nvidia": "tacotron2",
+    "glow_tts": "glow-tts",
+    "vits_orig": "vits",
+    "forward_tacotron": "ForwardTacotron",
+    "hifi_gan": "hifi-gan",
+    "parallel_wavegan": "ParallelWaveGAN",
 }
 
 APEX_SHIM_LINES = [
@@ -179,6 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description="Клонирование и автопатч старых TTS-репозиториев")
     parser.add_argument("--root", "--dest", dest="root", default="legacy_museum_repos", help="Папка под старые репо")
     parser.add_argument("--clone", "--target", dest="clone", nargs="*", default=[])
+    parser.add_argument("--fork-owner", default="", help="Логин GitHub (если клонировать из своих форков)")
     parser.add_argument("--patch-existing", action="store_true")
     args = parser.parse_args()
 
@@ -190,14 +203,19 @@ def main():
         "vits": "vits_orig",
         "forward-tacotron": "forward_tacotron",
         "hifi-gan": "hifi_gan",
+        "parallel-wavegan": "parallel_wavegan",
         "dc-tts": "dc_tts",
+        "matcha": "matcha_tts",
     }
     raw_targets = list(LEGACY_REPOS.keys()) if "all" in args.clone else [alias_map.get(x, x) for x in args.clone]
     targets = [t for t in raw_targets if t in LEGACY_REPOS]
     for name in targets:
         dest = root / name
         if not dest.exists():
-            subprocess.run(["git", "clone", "--depth", "1", LEGACY_REPOS[name], str(dest)], check=True)
+            url = LEGACY_REPOS[name]
+            if args.fork_owner.strip() and name in FORK_REPO_NAMES:
+                url = f"https://github.com/{args.fork_owner.strip()}/{FORK_REPO_NAMES[name]}.git"
+            subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
         patch_repo_dir(dest)
 
     if args.patch_existing:

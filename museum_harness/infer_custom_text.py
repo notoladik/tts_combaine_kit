@@ -75,8 +75,12 @@ def synth_frankenstein_variants(
             for name, sp_a, sp_b, alpha, pros, bw in presets:
                 mel = tts.infer(
                     p_t, l_t,
-                    speaker_id=sp_a, speaker_b=sp_b, morph_alpha=alpha,
-                    prosody_id=pros, bw_id=bw, noise_scale=0.45,
+                    speaker_id=sp_a,
+                    prosody_id=pros,
+                    bw_id=bw,
+                    morph_speaker_b=sp_b if alpha > 0 else None,
+                    morph_alpha=alpha,
+                    noise_scale=0.45,
                 )["mel"][0].cpu().numpy()
                 if name == "frankenstein_nikolai_wide":
                     saved_mel = mel

@@ -80,8 +80,10 @@ def main():
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-steps", type=int, default=80000)
-    ap.add_argument("--nikolai-warmup-steps", type=int, default=2000,
-                    help="Первые N шагов греть внимание на идеальной синтетике Николая (0 = сразу 50/50)")
+    ap.add_argument("--nikolai-warmup-steps", "--warmup-steps", dest="nikolai_warmup_steps", type=int, default=2000,
+                    help="Первые N шагов греть внимание на одном ровном спикере (0 = сразу 50/50)")
+    ap.add_argument("--warmup-speaker-id", type=int, default=1,
+                    help="ID спикера для прогрева MAS (по умолчанию 1 = Николай, если есть в датасете)")
     ap.add_argument("--flow-start-step", type=int, default=3000,
                     help="На каком шаге включать Residual Flow поверх устоявшегося PostNet")
     ap.add_argument("--save-every", type=int, default=1000)
@@ -106,6 +108,13 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    tb_writer = None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb_writer = SummaryWriter(log_dir=str(ckpt_dir / "tb_logs"))
+    except Exception:
+        pass
+
     step = 0
     latest_path = ckpt_dir / "latest.pt"
     if latest_path.exists():
@@ -117,11 +126,11 @@ def main():
         step = int(ckpt["step"])
         print(f"[АВТОПОДХВАТ] Продолжаем с шага {step} из {latest_path}")
 
-    has_nikolai = any(r["speaker_id"] == 1 for r in train_ds.rows)
+    has_warmup_spk = any(r["speaker_id"] == args.warmup_speaker_id for r in train_ds.rows)
 
     while step < args.max_steps:
-        in_warmup = has_nikolai and (step < args.nikolai_warmup_steps)
-        sampler = build_balanced_sampler(train_ds, only_speaker=1 if in_warmup else None)
+        in_warmup = has_warmup_spk and (step < args.nikolai_warmup_steps)
+        sampler = build_balanced_sampler(train_ds, only_speaker=args.warmup_speaker_id if in_warmup else None)
         loader = DataLoader(
             train_ds,
             batch_size=args.batch_size,
@@ -158,6 +167,14 @@ def main():
                     f"[шаг {step:06d}] loss={float(loss):.4f} | mel={float(out['mel_post']):.4f} "
                     f"| dur={float(out['dur']):.4f} | f0={float(out['f0']):.4f} | flow={float(out['flow']):.4f}"
                 )
+                if tb_writer is not None:
+                    tb_writer.add_scalar("train/loss", float(loss), step)
+                    tb_writer.add_scalar("train/mel_post", float(out["mel_post"]), step)
+                    tb_writer.add_scalar("train/mel_coarse", float(out["mel_coarse"]), step)
+                    tb_writer.add_scalar("train/prior", float(out["prior"]), step)
+                    tb_writer.add_scalar("train/dur", float(out["dur"]), step)
+                    tb_writer.add_scalar("train/f0", float(out["f0"]), step)
+                    tb_writer.add_scalar("train/flow", float(out["flow"]), step)
 
             if step % args.eval_every == 0 and len(val_ds) > 0:
                 model.eval()
@@ -178,6 +195,8 @@ def main():
                 save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler)
 
     save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler)
+    if tb_writer is not None:
+        tb_writer.close()
     print(f"[ГОТОВО] Обучение завершено на шаге {step}. Чекпоинт в {ckpt_dir / 'latest.pt'}")
 
 

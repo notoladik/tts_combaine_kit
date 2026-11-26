@@ -78,9 +78,28 @@ MUSEUM_MODELS = {
 }
 
 
+def _collect_dataset_chars_and_speakers(dataset_root: str):
+    ds_path = Path(dataset_root)
+    meta = ds_path / "metadata_coqui.csv"
+    chars_set = set()
+    speakers = set()
+    if meta.exists():
+        for line in meta.read_text(encoding="utf-8").splitlines():
+            parts = line.split("|")
+            if len(parts) >= 3:
+                chars_set.update(parts[1])
+                speakers.add(parts[2].strip())
+    if not chars_set:
+        chars_set.update(ch for ch in VOCAB_SYMBOLS if len(ch) == 1)
+    for bad in ("_", "~", "^", "#"):
+        chars_set.discard(bad)
+    return "".join(sorted(chars_set)), sorted(speakers)
+
+
 def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> dict:
     base = dict(MUSEUM_MODELS[arch_key])
-    chars = "".join(ch for ch in VOCAB_SYMBOLS if len(ch) == 1 and ch not in ("_", "~"))
+    chars, speakers = _collect_dataset_chars_and_speakers(dataset_root)
+    multi = len(speakers) != 1
     return {
         **base,
         "run_name": f"museum_{arch_key}",
@@ -96,14 +115,14 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> di
             "characters": chars,
             "punctuations": " !,.?-:",
         },
-        "use_speaker_embedding": True,
+        "use_speaker_embedding": multi,
         "epochs": 400,
         "save_step": 1000,
         "save_n_checkpoints": 3,
         "mixed_precision": True,
         "datasets": [{
             "formatter": "coqui",
-            "dataset_name": "ru_denis_nikolai",
+            "dataset_name": "custom_tts_dataset",
             "path": dataset_root,
             "meta_file_train": "metadata_coqui.csv",
         }],
