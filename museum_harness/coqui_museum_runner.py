@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+coqui_museum_runner.py — Единый стенд «Музея старых архитектур» на базе форка idiap/coqui-ai-TTS.
+"""
+
+import sys
+import json
+import argparse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from frankenstein_engine.config import VOCAB_SYMBOLS
+
+CANONICAL_AUDIO_CFG = {
+    "fft_size": 1024,
+    "win_length": 1024,
+    "hop_length": 256,
+    "frame_shift_ms": None,
+    "frame_length_ms": None,
+    "stft_pad_mode": "reflect",
+    "sample_rate": 22050,
+    "resample": False,
+    "preemphasis": 0.0,
+    "ref_level_db": 20,
+    "do_sound_norm": False,
+    "log_func": "np.log",
+    "do_trim_silence": False,
+    "num_mels": 80,
+    "mel_fmin": 0.0,
+    "mel_fmax": 11025.0,
+    "spec_gain": 1.0,
+    "signal_norm": False,
+}
+
+MUSEUM_MODELS = {
+    "tacotron2_ddc": {
+        "model": "tacotron2",
+        "r": 2,
+        "double_decoder_consistency": True,
+        "ddc_tlv": 6,
+        "location_attn": True,
+        "prenet_dropout": 0.5,
+        "batch_size": 24,
+        "lr": 1e-3,
+    },
+    "glow_tts": {
+        "model": "glow_tts",
+        "hidden_channels_enc": 192,
+        "hidden_channels_dec": 192,
+        "num_flow_blocks_dec": 12,
+        "batch_size": 32,
+        "lr": 1e-3,
+    },
+    "fast_pitch": {
+        "model": "fast_pitch",
+        "use_aligner": True,
+        "use_pitch": True,
+        "batch_size": 24,
+        "lr": 2e-4,
+    },
+    "overflow": {
+        "model": "overflow",
+        "state_per_phone": 2,
+        "batch_size": 16,
+        "lr": 1e-3,
+    },
+    "speedy_speech": {
+        "model": "speedy_speech",
+        "batch_size": 32,
+        "lr": 5e-4,
+    },
+    "vits": {
+        "model": "vits",
+        "batch_size": 16,
+        "lr": 2e-4,
+    },
+}
+
+
+def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> dict:
+    base = dict(MUSEUM_MODELS[arch_key])
+    chars = "".join(ch for ch in VOCAB_SYMBOLS if len(ch) == 1 and ch not in ("_", "~"))
+    return {
+        **base,
+        "run_name": f"museum_{arch_key}",
+        "output_path": str(Path(output_root) / arch_key),
+        "audio": CANONICAL_AUDIO_CFG,
+        "use_phonemes": False,
+        "characters": {
+            "characters_class": "TTS.tts.utils.text.characters.Graphemes",
+            "pad": "_",
+            "eos": "~",
+            "bos": "^",
+            "blank": "#",
+            "characters": chars,
+            "punctuations": " !,.?-:",
+        },
+        "use_speaker_embedding": True,
+        "epochs": 400,
+        "save_step": 1000,
+        "save_n_checkpoints": 3,
+        "mixed_precision": True,
+        "datasets": [{
+            "formatter": "coqui",
+            "dataset_name": "ru_denis_nikolai",
+            "path": dataset_root,
+            "meta_file_train": "metadata_coqui.csv",
+        }],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Генератор единых конфигов для музея старых TTS")
+    parser.add_argument("--dataset-root", "--dataset-dir", dest="dataset_root", default="/content/local_data/dataset")
+    parser.add_argument("--output-root", default="/content/drive/MyDrive/tts_combaine/museum_runs")
+    parser.add_argument("--out-dir", default="generated_museum_configs")
+    args = parser.parse_args()
+
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for arch in MUSEUM_MODELS:
+        cfg = build_coqui_config(arch, args.dataset_root, args.output_root)
+        p = out / f"{arch}_config.json"
+        p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Сгенерирован конфиг: {p}")
+
+
+if __name__ == "__main__":
+    main()

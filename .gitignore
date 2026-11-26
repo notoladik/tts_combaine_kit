@@ -1,0 +1,41 @@
+# Аудио, датасеты, предрасчитанные фичи и архивы (НИКОГДА не коммитить в Git!)
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.tar
+*.tar.gz
+*.npy
+*.npz
+denis_clean/
+nikolai_raw/
+*.staging/
+local_data/
+eval_outputs/
+
+# Веса нейросетей и экспорт ONNX
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+checkpoints/
+museum_runs/
+
+# Клонированные сторонние старые репозитории и сгенерированные конфиги
+legacy_museum_repos/
+legacy_repos/
+generated_museum_configs/
+standalone_configs/
+
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

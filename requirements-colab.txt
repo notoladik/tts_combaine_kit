@@ -1,0 +1,13 @@
+# Основные зависимости для обучения Франкенштейна и патчера в Google Colab (Tesla T4)
+soundfile>=0.12
+scipy>=1.10
+numba>=0.58
+onnx>=1.15
+onnxruntime>=1.17
+matplotlib>=3.7
+
+# Опциональные комбайны для музейной полки (ставь только тот, который хочешь пощупать сегодня):
+# coqui-tts              # сразу 6 ретро-архитектур: Tacotron2-DDC, Glow-TTS, FastPitch, OverFlow, SpeedySpeech, VITS
+# piper-tts              # или клон https://github.com/OHF-Voice/piper1-gpl для чистого Piper VITS -> ONNX
+# matcha-tts             # лёгкий Flow-Matching наследник Grad-TTS
+# parallel-wavegan       # музей вокодеров kan-bayashi (PWG, MelGAN, Multi-band MelGAN, HiFi-GAN)
