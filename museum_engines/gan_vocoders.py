@@ -141,6 +141,78 @@ class ParallelWaveGANGenerator(nn.Module):
         return self.last_conv(skips * (len(self.blocks) ** -0.5))
 
 
+class iSTFTNetGenerator(nn.Module):
+    """
+    iSTFTNet (Kaneko et al., 2022): гибрид HiFi-GAN (первые 2 апсэмпла x8*8=64)
+    и прямого ONNX-безопасного iSTFT (hop=4, n_fft=16) на выходе -> 256x суммарно.
+    """
+
+    def __init__(self, n_mels: int = 80, upsample_initial_channel: int = 256):
+        super().__init__()
+        from .vocos_22k import OnnxSafeISTFTHead
+        self.conv_pre = weight_norm(nn.Conv1d(n_mels, upsample_initial_channel, 7, 1, padding=3))
+        self.ups = nn.ModuleList([
+            weight_norm(nn.ConvTranspose1d(upsample_initial_channel, upsample_initial_channel // 2, 16, 8, padding=4)),
+            weight_norm(nn.ConvTranspose1d(upsample_initial_channel // 2, upsample_initial_channel // 4, 16, 8, padding=4)),
+        ])
+        self.resblocks = nn.ModuleList([
+            ResBlock1(upsample_initial_channel // 2, 3, (1, 3, 5)),
+            ResBlock1(upsample_initial_channel // 2, 7, (1, 3, 5)),
+            ResBlock1(upsample_initial_channel // 4, 3, (1, 3, 5)),
+            ResBlock1(upsample_initial_channel // 4, 7, (1, 3, 5)),
+        ])
+        self.istft_head = OnnxSafeISTFTHead(upsample_initial_channel // 4, n_fft=16, hop_length=4)
+
+    def forward(self, log_mel: torch.Tensor) -> torch.Tensor:
+        x = self.conv_pre(log_mel)
+        for i, up in enumerate(self.ups):
+            x = up(F.leaky_relu(x, 0.1))
+            x = 0.5 * (self.resblocks[i * 2](x) + self.resblocks[i * 2 + 1](x))
+        x = F.leaky_relu(x, 0.1)
+        return self.istft_head(x)
+
+
+class WaveGlowLiteGenerator(nn.Module):
+    """
+    Компактный обратимый Flow-вокодер в духе WaveGlow (без apex):
+    упаковывает сигнал по группам 8, прогоняет через 6 слоёв Affine Coupling с WaveNet-ядром.
+    """
+
+    def __init__(self, n_mels: int = 80, n_group: int = 8, n_flows: int = 6, hidden_ch: int = 64, hop_length: int = 256):
+        super().__init__()
+        self.n_group = n_group
+        self.hop_length = hop_length
+        self.upsample = nn.Upsample(scale_factor=hop_length, mode="linear", align_corners=False)
+        self.flows = nn.ModuleList([
+            nn.ModuleDict({
+                "in_proj": weight_norm(nn.Conv1d(n_group // 2, hidden_ch, 1)),
+                "cond_proj": nn.Conv1d(n_mels * n_group, hidden_ch * 2, 1),
+                "wn": nn.Conv1d(hidden_ch, hidden_ch * 2, 3, padding=1),
+                "out_proj": nn.Conv1d(hidden_ch, n_group, 1),
+            })
+            for _ in range(n_flows)
+        ])
+
+    def forward(self, log_mel: torch.Tensor) -> torch.Tensor:
+        b, _, t_mel = log_mel.shape
+        cond = self.upsample(log_mel)  # [B, 80, T*256]
+        t_wav = cond.size(-1)
+        cond_g = cond.view(b, -1, t_wav // self.n_group)  # [B, 80*8, T*32]
+        x = torch.randn(b, self.n_group, t_wav // self.n_group, device=log_mel.device, dtype=log_mel.dtype) * 0.6
+
+        for fl in self.flows:
+            xa, xb = x.chunk(2, dim=1)
+            h = fl["in_proj"](xa)
+            ha, hb = (fl["wn"](h) + fl["cond_proj"](cond_g)).chunk(2, dim=1)
+            z = torch.tanh(ha) * torch.sigmoid(hb)
+            log_s, shift = fl["out_proj"](z).chunk(2, dim=1)
+            xb = xb * torch.exp(torch.clamp(log_s, -3.0, 3.0)) + shift
+            x = torch.cat([xb, xa], dim=1)  # swap halves
+
+        wav = x.transpose(1, 2).contiguous().view(b, 1, t_wav)
+        return torch.tanh(wav)
+
+
 def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
     from .vocos_22k import Vocos22k
     arch = arch.lower()
@@ -154,4 +226,8 @@ def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
         return MelGANGenerator(n_mels=n_mels)
     if arch in ("pwg", "parallel_wavegan"):
         return ParallelWaveGANGenerator(n_mels=n_mels)
-    raise ValueError(f"Неизвестный вокодер: {arch}. Доступно: vocos, hifigan_v1, hifigan_v2, melgan, pwg")
+    if arch == "istftnet":
+        return iSTFTNetGenerator(n_mels=n_mels)
+    if arch == "waveglow":
+        return WaveGlowLiteGenerator(n_mels=n_mels)
+    raise ValueError(f"Неизвестный вокодер: {arch}. Доступно: vocos, hifigan_v1, hifigan_v2, melgan, pwg, istftnet, waveglow")

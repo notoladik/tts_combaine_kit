@@ -5,6 +5,7 @@
 
 ДЕРЕВО ФАЙЛОВ ПРОЕКТА:
 ├── README_START_HERE.txt                  — эта инструкция
+├── GUIDE_FOR_DUMMIES.md                   — подробный гайд для новичков: сбор датасета, Colab и CPU-запуск
 ├── AGENTS.md                              — правила проекта для Antigravity / AI-агентов
 ├── benchmark_ru_50.txt                    — 50 эталонных фраз для честного теста
 ├── Colab_Combaine_and_Frankenstein.ipynb  — ноутбук для Google Colab (Tesla T4)
@@ -15,8 +16,13 @@
 │   ├── 03_pack_for_colab.py               — сборка единого dataset_pack.tar из 1..N голосов
 │   └── phonetic_drill_ru.txt              — фонетический тренажёр со сложными стыками согласных
 │
+├── museum_engines/                        — ЧИСТЫЕ PYTORCH 2.x МОДЕЛИ И ВОКОДЕРЫ (без Coqui/TF1)
+│   ├── dc_tts.py / tacotron2.py / forward_tacotron.py — музейная акустика с маской >7.6 кГц
+│   ├── vocos_22k.py / gan_vocoders.py     — Vocos (iSTFT->ONNX), HiFi-GAN v1/v2, MelGAN, ParallelWaveGAN
+│   └── train_acoustic.py / train_vocoders.py — общие тренеры с best_val.pt и экспортом в ONNX
+│
 ├── museum_harness/                        — СТЕНД ДВИЖКОВ И ПАТЧЕР
-│   ├── train_engine.py                    — единый запуск обучения выбранного движка
+│   ├── train_engine.py                    — единый запуск обучения выбранного движка/вокодера
 │   ├── infer_custom_text.py               — озвучка своего текста всеми движками + CLI для CPU
 │   ├── autopatch_legacy_repos.py          — авто-патч старых репо 2017–2022 под PyTorch 2.x
 │   ├── coqui_museum_runner.py             — генератор конфигов Tacotron2/Glow-TTS/FastPitch/OverFlow/VITS
@@ -28,18 +34,20 @@
     ├── frontend_ru.py                     — ударения, фонемы, маркер вопроса <Q>, латиница с русским акцентом
     ├── mel_and_mask.py                    — канонический 80-мел + маска верхних частот для ретро-TTS
     ├── mas_aligner.py                     — монотонный элайнер MAS без сборки Cython и MFA
-    ├── modules.py / model.py              — Transformer + FastPitch Variance + PostNet + Flow + морфинг
-    ├── dataset.py / train.py              — кэш на SSD, баланс батчей, TensorBoard и автоподхват latest.pt
+    ├── modules.py / model.py              — Transformer + FastPitch Variance + PostNet + Flow + N-спикерный морфинг
+    ├── dataset.py / train.py              — кэш на SSD, баланс батчей, best_val.pt, lr_decay, TensorBoard
+    ├── vocoder_bridge.py                  — мост вокодеров (BigVGAN v2, WORLD, Vocos, HiFi-GAN, ONNX, Griffin-Lim)
     ├── finetune_new_voice.py              — быстрый файнтюн нового голоса в слот 2..63 за 15–30 минут
-    └── export_and_infer_onnx.py           — экспорт в ONNX (opset 17) и синтез на обычном CPU
+    └── export_and_infer_onnx.py           — finalize (.pt без оптимизатора), экспорт в ONNX и синтез на CPU
 
 
 ================================================================================
 ВАЖНО ПОНИМАТЬ ПРО СТОРОННИЕ ДВИЖКИ:
 ================================================================================
 - Каждый движок учит СВОЮ ОТДЕЛЬНУЮ МОДЕЛЬ в своей папке на Google Drive:
-  * `frankenstein` -> `<DRIVE_DIR>/checkpoints/latest.pt`
-  * `coqui:*` / `legacy:*` / `piper` / `matcha_tts` -> `<DRIVE_DIR>/museum_runs/<движок>/`
+  * `frankenstein` -> `<DRIVE_DIR>/checkpoints/latest.pt` и `best_val.pt`
+  * `museum:*` / `vocoder:*` / `coqui:*` / `legacy:*` / `piper` / `matcha_tts` -> `<DRIVE_DIR>/museum_runs/<движок>/`
+  * Обученные вокодеры автоматически выгружают `.onnx` в `<DRIVE_DIR>/vocoders/`!
 - Общий у них только датасет (`dataset_pack.tar`) и единый стандарт звука
   (22050 Гц, 80 мел-каналов, hop 256). Поэтому вокодеры совместимы между собой!
 
@@ -52,8 +60,8 @@
 
 2. (Если делаешь заново) почисти живой голос, выгрузи SAPI5 и собери tar:
    python pc_tools/01_prepare_denis.py --input D:\путь_к_голосу --output denis_clean
-   python pc_tools/02_dump_sapi5_nikolai.py --denis-manifest denis_clean\manifest.jsonl ^
-       --extra-lines pc_tools/phonetic_drill_ru.txt --output nikolai_raw --voice "Nicolai"
+   python pc_tools/02_dump_sapi5_nikolai.py --texts denis_clean\prompts_from_denis.txt ^
+       pc_tools\phonetic_drill_ru.txt --output nikolai_raw --voice "ELAN TTS Russian (Nicolai 16Khz)"
    python pc_tools/03_pack_for_colab.py --denis denis_clean --nikolai nikolai_raw --out-tar dataset_pack.tar
 
 3. Закинь на Google Диск в папку `MyDrive/tts_frankenstein`:
@@ -63,11 +71,12 @@
 
 4. Открой `Colab_Combaine_and_Frankenstein.ipynb` в Google Colab (GPU T4):
    - Шаг 1 (`Setup & Dependencies`): жми Play. (Если тянешь прямо с GitHub, переключи `CODE_SOURCE` на `GitHub` и выбери ветку `patches` или `main`).
-   - Шаг 2 (`Load Dataset & Inspect Spectrum`): жми Play — распакует `dataset_pack.tar` и нарисует спектры.
-   - Шаг 3: можно пропустить (шаг 4 сам подтянет нужное).
-   - Шаг 4 (`Select Engine & Begin Training!`): в выпадающем списке `ENGINE` выбери любой движок (`frankenstein`, `coqui:glow_tts`, `coqui:tacotron2_ddc`, `legacy:vits_orig`, `piper` и т.д.) и жми Play.
-   - Шаг 5: впиши свой текст в `CUSTOM_TEXT`, слушай морфинг и сравнивай движки/вокодеры.
-   - Шаг 6: выгрузи `frankenstein_acoustic.onnx` и забери `museum_matrix.html`.
+   - Шаг 2 (`Load Dataset, Autofix & Inspect Spectrum`): жми Play — распакует `dataset_pack.tar`, при желании докинет `EXTRA_DATASETS`, проверит вокодеры и нарисует спектры.
+   - Шаг 3 (`Launch TensorBoard`): запускает TensorBoard (графики, матрицы внимания и звук) в отдельной ячейке.
+   - Шаг 4 (`Select Engine / Vocoder & Begin Training!`): выбери `[Акустика]`, `[E2E Текст->Звук]` или `[Вокодер]` и жми Play.
+   - Шаг 5 (`Morphing Lab, Vocoder Picker & Mel/Attention Plot`): озвучка своего текста с выбором вокодера (`BigVGAN v2`, `WORLD`, `Vocos`, `HiFi-GAN`, `ONNX`, `Griffin-Lim`), смешиванием `0:0.5 1:0.5` и графиками `Mel + Attention`.
+   - Шаг 6 (`Bonus: All Speakers / Engines / Vocoders + Download ZIP`): пакетный прогон всех голосов/движков/вокодеров и скачивание `allsynth.zip`.
+   - Шаг 7 (`Finalize`): сжатие в `frankenstein_finalized.pt`, экспорт `frankenstein_acoustic.onnx` и сборка `museum_matrix.html`.
 
 
 ================================================================================

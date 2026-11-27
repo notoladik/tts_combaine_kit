@@ -126,28 +126,57 @@ def synth_frankenstein_variants(
                 out_wav = out_dir / f"{name}.wav"
                 sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
                 results.append((name, out_wav))
-        return results, saved_mel
-    if onnx_path and onnx_path.exists():
-        import onnxruntime as ort
-        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-        for name, sp_a, sp_b, alpha, pros, bw in presets:
-            inputs = {
-                "phoneme_ids": np.asarray([pids], dtype=np.int64),
-                "lang_ids": np.asarray([lids], dtype=np.int64),
-                "speaker_a": np.asarray([sp_a], dtype=np.int64),
-                "speaker_b": np.asarray([sp_b], dtype=np.int64),
-                "morph_alpha": np.asarray([alpha], dtype=np.float32),
-                "prosody_id": np.asarray([pros], dtype=np.int64),
-                "bw_id": np.asarray([bw], dtype=np.int64),
-                "scales": np.asarray([1.0, 1.0, 0.0, 0.45], dtype=np.float32),
-            }
-            mel = sess.run(["log_mel"], inputs)[0][0]
-            if name == "frankenstein_nikolai_wide":
-                saved_mel = mel
-            wav = voc.decode(mel)
-            out_wav = out_dir / f"{name}.wav"
-            sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
-            results.append((name, out_wav))
+        return results
+
+
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
     return results, saved_mel
 
 
@@ -161,10 +190,108 @@ def synth_coqui_museum(
     results: List[Tuple[str, Path]] = []
     if not museum_runs_dir.exists():
         return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
     try:
         from TTS.utils.synthesizer import Synthesizer
     except Exception:
         return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
 
     for run_dir in sorted(museum_runs_dir.iterdir()):
         if not run_dir.is_dir():
@@ -198,6 +325,55 @@ def synth_coqui_museum(
     return results
 
 
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
+
+
 def synth_museum_engines(
     text_stressed: str,
     museum_runs_dir: Path,
@@ -209,11 +385,109 @@ def synth_museum_engines(
     results: List[Tuple[str, Path]] = []
     if not museum_runs_dir.exists():
         return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
     try:
         import torch
         from museum_engines.train_acoustic import build_acoustic_model
     except Exception:
         return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
 
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     cfg = FrankensteinConfig()
@@ -240,6 +514,125 @@ def synth_museum_engines(
             print(f"[Museum skip {arch}] {exc}")
     return results
 
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
+    return results, saved_mel
+    if onnx_path and onnx_path.exists():
+        import onnxruntime as ort
+        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        for name, sp_a, sp_b, alpha, pros, bw in presets:
+            inputs = {
+                "phoneme_ids": np.asarray([pids], dtype=np.int64),
+                "lang_ids": np.asarray([lids], dtype=np.int64),
+                "speaker_a": np.asarray([sp_a], dtype=np.int64),
+                "speaker_b": np.asarray([sp_b], dtype=np.int64),
+                "morph_alpha": np.asarray([alpha], dtype=np.float32),
+                "prosody_id": np.asarray([pros], dtype=np.int64),
+                "bw_id": np.asarray([bw], dtype=np.int64),
+                "scales": np.asarray([1.0, 1.0, 0.0, 0.45], dtype=np.float32),
+            }
+            mel = sess.run(["log_mel"], inputs)[0][0]
+            if name == "frankenstein_nikolai_wide":
+                saved_mel = mel
+            wav = voc.decode(mel)
+            out_wav = out_dir / f"{name}.wav"
+            sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
+            results.append((name, out_wav))
+    return results
 
 def compare_vocoders_on_mel(
     mel_2d: np.ndarray,
@@ -273,6 +666,55 @@ def compare_vocoders_on_mel(
             out_wav = out_dir / f"vocoder_cmp__{vp.stem}.wav"
             sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
             results.append((f"vocoder_cmp__{vp.stem}", out_wav))
+    return results
+
+
+def synth_piper_and_matcha(
+    raw_text: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+) -> List[Tuple[str, Path]]:
+    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+
+    piper_dir = museum_runs_dir / "piper"
+    if piper_dir.exists():
+        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if onnx_cands:
+            try:
+                import wave
+                from piper import PiperVoice
+                voice = PiperVoice.load(str(onnx_cands[0]))
+                out_wav = out_dir / "piper_ru.wav"
+                with wave.open(str(out_wav), "wb") as wf:
+                    voice.synthesize(raw_text, wf)
+                results.append(("piper_ru", out_wav))
+            except Exception as exc:
+                print(f"[Piper skip] {exc}")
+
+    matcha_dir = museum_runs_dir / "matcha_tts"
+    if matcha_dir.exists():
+        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpt_cands:
+            try:
+                import torch
+                from matcha.models.matcha_tts import MatchaTTS
+                from matcha.text import text_to_sequence
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                seq = torch.tensor([text_to_sequence(raw_text, [])], dtype=torch.long, device=dev)
+                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                with torch.no_grad():
+                    out = m.synthesise(seq, seq_len, n_timesteps=10)
+                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                out_wav = out_dir / "matcha_tts_ru.wav"
+                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                results.append(("matcha_tts_ru", out_wav))
+            except Exception as exc:
+                print(f"[Matcha skip] {exc}")
     return results
 
 def write_custom_html(text: str, stressed: str, items: List[Tuple[str, Path]], out_html: Path):
@@ -354,6 +796,9 @@ def run_once(args, raw_text: str):
     if args.museum_runs:
         all_items.extend(
             synth_museum_engines(stressed, Path(args.museum_runs), voc_bridge, out_dir, device=args.device)
+        )
+        all_items.extend(
+            synth_piper_and_matcha(raw_text, Path(args.museum_runs), voc_bridge, out_dir)
         )
         all_items.extend(
             synth_coqui_museum(phon_str, Path(args.museum_runs), out_dir, speaker_name=args.coqui_speaker)

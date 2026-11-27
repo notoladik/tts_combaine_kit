@@ -44,6 +44,8 @@ AVAILABLE_ENGINES = [
     "museum:tacotron2",
     "museum:forward_tacotron",
     "vocoder:vocos",
+    "vocoder:istftnet",
+    "vocoder:waveglow",
     "vocoder:hifigan_v1",
     "vocoder:hifigan_v2",
     "vocoder:melgan",
@@ -90,6 +92,8 @@ def run_frankenstein(args):
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
+    if args.base_ckpt.strip() and args.start_from == "fresh":
+        cmd.extend(["--warm-start-ckpt", args.base_ckpt.strip()])
     if args.scale_lr_by_batch:
         cmd.append("--scale-lr-by-batch")
     if args.lr_decay:
@@ -98,9 +102,11 @@ def run_frankenstein(args):
 
 
 def run_frankenstein_finetune(args):
-    base_ckpt = args.base_ckpt or str(Path(args.drive_dir) / "checkpoints" / "latest.pt")
-    new_manifest = args.new_manifest or str(Path(args.data_root) / "train_manifest.jsonl")
-    out_ckpt = str(Path(args.drive_dir) / "checkpoints" / f"finetune_spk_{args.target_speaker_id}.pt")
+    ckpt_dir = Path(args.drive_dir) / "checkpoints"
+    default_base = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
+    base_ckpt = args.base_ckpt.strip() or str(default_base)
+    new_manifest = args.new_manifest.strip() or str(Path(args.data_root) / "train_manifest.jsonl")
+    out_ckpt = str(ckpt_dir / f"finetune_spk_{args.target_speaker_id}.pt")
     cmd = [
         sys.executable, "-m", "frankenstein_engine.finetune_new_voice",
         "--base-ckpt", base_ckpt,
@@ -109,6 +115,7 @@ def run_frankenstein_finetune(args):
         "--target-speaker-id", str(args.target_speaker_id),
         "--init-from", str(args.init_from),
         "--steps", str(args.max_steps),
+        "--save-every", str(min(args.save_every, 500)),
         "--batch-size", str(args.batch_size),
     ]
     _run(cmd)
@@ -285,6 +292,33 @@ def run_legacy(repo_key: str, args):
         transcript_lines = [f"{Path(w).name}|{txt}|{txt}" for w, txt in rows]
         (run_out / "transcript.csv").write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
         print(f"[DC-TTS] Репо пропатчено в {repo_dir}, transcript.csv готов в {run_out / 'transcript.csv'}.")
+    elif repo_key == "vits2":
+        cfg_data["model"]["use_spk_conditioned_encoder"] = True
+        cfg_data["model"]["use_noise_scaled_mas"] = True
+        local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
+    elif repo_key == "grad_tts":
+        grad_sub = (repo_dir / "Grad-TTS") if (repo_dir / "Grad-TTS").exists() else repo_dir
+        (run_out / "train_grad.txt").write_text((cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        (run_out / "val_grad.txt").write_text((cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        entry = "train_multi_speaker.py" if (grad_sub / "train_multi_speaker.py").exists() else "train.py"
+        _run([sys.executable, entry], cwd=grad_sub)
+    elif repo_key == "styletts2":
+        st_cfg = {
+            "log_dir": str(run_out),
+            "save_freq": max(1, args.save_every // 500),
+            "batch_size": min(args.batch_size, 8),
+            "epochs": max(10, args.max_steps // 200),
+            "preprocess_params": {"sr": 22050, "spect_params": {"n_fft": 1024, "win_length": 1024, "hop_length": 256}},
+            "data_params": {
+                "train_data": str(cfg_out / "train_multispeaker_ipa.txt"),
+                "val_data": str(cfg_out / "val_multispeaker_ipa.txt"),
+                "root_path": str(ds_root),
+            },
+        }
+        st_yaml = run_out / "config_ru.yml"
+        st_yaml.write_text(json.dumps(st_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _run([sys.executable, "train_first.py", "--config_path", str(st_yaml)], cwd=repo_dir)
     elif repo_key == "forward_tacotron":
         print(f"[INFO] Репо {repo_key} склонировано и пропатчено в {repo_dir}.")
         print("Запусти препроцессинг и обучение внутри папки:")
@@ -335,6 +369,13 @@ def run_vocoder_train(arch: str, args):
     _run(cmd)
 
 
+def _ensure_espeak_ng():
+    import shutil
+    if os.name == "posix" and shutil.which("espeak-ng") is None:
+        subprocess.run(["apt-get", "-qq", "update"], check=False)
+        subprocess.run(["apt-get", "-qq", "install", "-y", "espeak-ng"], check=False)
+
+
 def run_modern_standalone(target: str, args):
     ds_root = Path(args.data_root)
     cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
@@ -345,15 +386,91 @@ def run_modern_standalone(target: str, args):
     repo_dir = _ensure_legacy_repo(target, legacy_root)
     run_out = Path(args.drive_dir) / "museum_runs" / target
     run_out.mkdir(parents=True, exist_ok=True)
+    _ensure_espeak_ng()
 
     if target == "piper":
-        print(f"[Piper] Метаданные готовы: {cfg_out / 'metadata_piper_multispeaker.csv'}")
-        print("Устанавливаем piper1-gpl и запускаем обучение (для старта с чекпоинта передай --resume_from_checkpoint):")
-        _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
-        print(f"[ГОТОВО] Окружение Piper собрано. Запускай python3 -m piper.train ... (папка выходов: {run_out})")
+        try:
+            _run([sys.executable, "-m", "pip", "install", "-q", "-e", f"{repo_dir}[train]"])
+        except Exception:
+            _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
+        build_sh = repo_dir / "build_monotonic_align.sh"
+        if build_sh.exists() and os.name == "posix":
+            subprocess.run(["bash", str(build_sh)], cwd=str(repo_dir), check=False)
+
+        train_rows = [json.loads(l) for l in (ds_root / "train_manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        speakers = sorted({int(r["speaker_id"]) for r in train_rows})
+        piper_csv = run_out / "piper_train.csv"
+        csv_lines = []
+        for r in train_rows:
+            fname = Path(r["wav"]).name
+            txt = r["text"].replace("+", "")
+            if len(speakers) > 1:
+                csv_lines.append(f"{fname}|{r['speaker_id']}|{txt}")
+            else:
+                csv_lines.append(f"{fname}|{txt}")
+        piper_csv.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+        cache_dir = Path("/content/piper_cache") if Path("/content").exists() else (run_out / "cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable, "-m", "piper.train", "fit",
+            "--data.voice_name", "frankenstein_ru",
+            "--data.csv_path", str(piper_csv),
+            "--data.audio_dir", str(ds_root / "wavs"),
+            "--model.sample_rate", "22050",
+            "--data.espeak_voice", "ru",
+            "--data.cache_dir", str(cache_dir),
+            "--data.config_path", str(run_out / "piper_config.json"),
+            "--data.batch_size", str(min(args.batch_size, 16)),
+            "--trainer.default_root_dir", str(run_out),
+            "--trainer.max_steps", str(args.max_steps),
+        ]
+        ckpts = sorted(run_out.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if ckpts:
+            cmd.extend(["--ckpt_path", str(ckpts[0])])
+        _run(cmd, cwd=repo_dir)
+
     elif target == "matcha_tts":
         _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
-        print(f"[Matcha-TTS] Списки готовы в {cfg_out / 'train_multispeaker_ipa.txt'}. Папка выходов: {run_out}")
+        import numpy as np
+        mel_files = list((ds_root / "wavs").glob("*.mel.npy"))[:200]
+        if mel_files:
+            vals = [np.load(str(p)) for p in mel_files]
+            mel_mean = float(np.mean([v.mean() for v in vals]))
+            mel_std = float(np.mean([v.std() for v in vals]))
+        else:
+            mel_mean, mel_std = -5.5366, 2.1161
+
+        data_yaml = repo_dir / "configs" / "data" / "frankenstein_ru.yaml"
+        data_yaml.parent.mkdir(parents=True, exist_ok=True)
+        yaml_cfg = {
+            "_target_": "matcha.data.text_mel_datamodule.TextMelDataModule",
+            "name": "frankenstein_ru",
+            "train_filelist_path": str(cfg_out / "train_multispeaker_ipa.txt"),
+            "valid_filelist_path": str(cfg_out / "val_multispeaker_ipa.txt"),
+            "batch_size": min(args.batch_size, 16),
+            "num_workers": 2,
+            "pin_memory": True,
+            "cleaners": [],
+            "add_blank": True,
+            "n_spks": 64,
+            "n_fft": 1024,
+            "n_feats": 80,
+            "sample_rate": 22050,
+            "hop_length": 256,
+            "win_length": 1024,
+            "f_min": 0.0,
+            "f_max": 11025.0,
+            "data_statistics": {"mel_mean": round(mel_mean, 4), "mel_std": round(mel_std, 4)},
+            "seed": 1234,
+        }
+        data_yaml.write_text(json.dumps(yaml_cfg, indent=2) + "\n", encoding="utf-8")
+        _run([
+            sys.executable, "matcha/train.py",
+            "data=frankenstein_ru",
+            f"trainer.max_steps={args.max_steps}",
+            f"paths.output_dir={run_out}",
+        ], cwd=repo_dir)
 
 
 def main():

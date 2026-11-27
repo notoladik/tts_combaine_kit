@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-finetune_new_voice.py — Быстрый файнтюн нового голоса (слоты 2..63+) за 15–30 минут в Colab!
+finetune_new_voice.py — Быстрое дообучение нового голоса (слоты 2..63+) поверх базового претрейна!
 
-Намертво замораживает `PhonemeEncoder` (чтобы сетка не разучилась читать по-русски даже на
-крошечном 10-минутном датасете) и дообучает новый слот тембра + FiLM + декодер.
+Как в Uberduck Tacotron 2 pipeline:
+- Принимает локальный путь, Google Drive ID или URL базовой претренированной модели;
+- Намертво замораживает `PhonemeEncoder` (чтобы сетка не забыла русскую дикцию даже на 15–30 мин аудио);
+- Сохраняет чекпоинт каждые `--save-every` шагов (с автоподхватом при обрыве Colab) и пишет логи в TensorBoard.
 """
 
 import argparse
@@ -17,16 +19,18 @@ from torch.utils.data import DataLoader
 from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, precompute_features
 from .model import FrankensteinTTS
+from .vocoder_bridge import resolve_remote_or_local_file
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Быстрое дообучение нового голоса поверх базы Денис+Николай")
-    ap.add_argument("--base-ckpt", required=True, help="Путь к базовому latest.pt")
+    ap = argparse.ArgumentParser(description="Быстрое дообучение нового голоса поверх базового претрейна")
+    ap.add_argument("--base-ckpt", required=True, help="Путь, URL или Google Drive ID базовой претренированной модели")
     ap.add_argument("--new-manifest", required=True, help="Путь к manifest.jsonl нового голоса")
-    ap.add_argument("--out-ckpt", required=True, help="Куда сохранить обновлённый чекпоинт")
+    ap.add_argument("--out-ckpt", required=True, help="Куда сохранить дообученный чекпоинт")
     ap.add_argument("--target-speaker-id", type=int, default=2, help="В какой слот поселить голос (2..63 или выше)")
-    ap.add_argument("--init-from", type=int, default=0, help="Чей тембр взять за основу: 0=человек, 1=ретро-TTS")
+    ap.add_argument("--init-from", type=int, default=0, help="Чей тембр взять за основу: 0=живой человек, 1=ретро-TTS")
     ap.add_argument("--steps", type=int, default=4000)
+    ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-4)
     args = ap.parse_args()
@@ -34,7 +38,21 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda")
 
-    ckpt = torch.load(args.base_ckpt, map_location=device, weights_only=False)
+    out_p = Path(args.out_ckpt)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    # Если out_ckpt уже есть, продолжаем прямо с него (защита от обрыва Colab!)
+    if out_p.exists():
+        ckpt_path = out_p
+        resuming = True
+        print(f"[АВТОПОДХВАТ] Продолжаем файнтюн из {out_p}")
+    else:
+        cache_dir = Path("/content/model_cache") if Path("/content").exists() else out_p.parent
+        ckpt_path = resolve_remote_or_local_file(args.base_ckpt, cache_dir, "base_pretrained.pt")
+        resuming = False
+        print(f"[СТАРТ] Берём претрейн: {ckpt_path}")
+
+    ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     cfg = FrankensteinConfig(**ckpt.get("config", {}))
     model = FrankensteinTTS(cfg).to(device)
     model.load_state_dict(ckpt["model"], strict=True)
@@ -42,7 +60,15 @@ def main():
     if args.target_speaker_id >= model.cfg.n_speakers:
         model.expand_speaker_slots(args.target_speaker_id + 8)
 
-    model.freeze_for_fast_voice_finetune(args.target_speaker_id, init_from_speaker_id=args.init_from)
+    if not resuming:
+        model.freeze_for_fast_voice_finetune(args.target_speaker_id, init_from_speaker_id=args.init_from)
+        step = 0
+    else:
+        for p in model.encoder.parameters():
+            p.requires_grad = False
+        for p in model.grl_head.parameters():
+            p.requires_grad = False
+        step = int(ckpt.get("step", 0))
 
     manifest_p = Path(args.new_manifest)
     precompute_features(manifest_p.parent, model.cfg)
@@ -53,9 +79,30 @@ def main():
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    if resuming and "optimizer" in ckpt:
+        try:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        except Exception:
+            pass
 
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_tts_batch)
-    step = 0
+    tb = None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb = SummaryWriter(log_dir=str(out_p.parent / "tb_logs"))
+    except Exception:
+        pass
+
+    def _save():
+        tmp = out_p.with_suffix(".pt.tmp")
+        torch.save({
+            "step": step,
+            "config": asdict(model.cfg),
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+        }, str(tmp))
+        tmp.replace(out_p)
+
+    loader = DataLoader(ds, batch_size=min(args.batch_size, max(1, len(ds))), shuffle=True, collate_fn=collate_tts_batch)
     while step < args.steps:
         for batch in loader:
             if step >= args.steps:
@@ -72,12 +119,17 @@ def main():
             scaler.step(optimizer)
             scaler.update()
             step += 1
-            if step % 100 == 0:
-                print(f"[finetune spk={args.target_speaker_id} | шаг {step:05d}] loss={float(loss):.4f}")
 
-    out_p = Path(args.out_ckpt)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"step": step, "config": asdict(model.cfg), "model": model.state_dict()}, str(out_p))
+            if step % 50 == 0:
+                print(f"[finetune spk={args.target_speaker_id} | шаг {step:05d}/{args.steps}] loss={float(loss):.4f}")
+                if tb:
+                    tb.add_scalar("finetune/loss", float(loss), step)
+            if step % args.save_every == 0:
+                _save()
+
+    _save()
+    if tb:
+        tb.close()
     print(f"[ГОТОВО] Новый голос записан в слот #{args.target_speaker_id} -> {out_p}")
 
 

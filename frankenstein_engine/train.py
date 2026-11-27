@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader
 from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler, precompute_features
 from .model import FrankensteinTTS
-from .vocoder_bridge import mel_to_wav_griffin_lim
+from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
 
 
 def _safe_copy_to_drive(stage_file: Path, dst_file: Path):
@@ -121,7 +121,9 @@ def main():
                     help="Полный горизонт шагов для косинусного расписания lr (чтобы пауза на 20k не обрушивала lr)")
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"],
                     help="Откуда продолжать обучение: latest.pt, best_val.pt или с нуля")
-    ap.add_argument("--max-steps", type=int, default=80000)
+    ap.add_argument("--warm-start-ckpt", default="",
+                    help="Путь, URL или Google Drive ID претрейна для переноса весов при старте с шага 0")
+    ap.add_argument("--max-steps", type=int, default=40000)
     ap.add_argument("--nikolai-warmup-steps", "--warmup-steps", dest="nikolai_warmup_steps", type=int, default=2000,
                     help="Первые N шагов греть внимание на одном ровном спикере (0 = сразу 50/50)")
     ap.add_argument("--warmup-speaker-id", type=int, default=1,
@@ -176,6 +178,15 @@ def main():
         step = int(ckpt.get("step", 0))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
         print(f"[АВТОПОДХВАТ] Продолжаем с шага {step} из {resume_path} (base_lr={base_lr:.6g}, best_val={best_val_loss:.4f})")
+    elif args.warm_start_ckpt.strip():
+        cache_dir = Path("/content/model_cache") if Path("/content").exists() else ckpt_dir
+        ws_path = resolve_remote_or_local_file(args.warm_start_ckpt.strip(), cache_dir, "warm_start_base.pt")
+        ws_ckpt = torch.load(str(ws_path), map_location=device, weights_only=False)
+        ws_state = ws_ckpt.get("model", ws_ckpt)
+        cur_state = model.state_dict()
+        compatible = {k: v for k, v in ws_state.items() if k in cur_state and v.shape == cur_state[k].shape}
+        model.load_state_dict(compatible, strict=False)
+        print(f"[WARM START] Перенесено {len(compatible)}/{len(cur_state)} слоёв из претрейна {ws_path.name} (шаг с 0)")
     else:
         print(f"[СТАРТ] Обучение с шага 0 (start_from={args.start_from}, base_lr={base_lr:.6g})")
 
