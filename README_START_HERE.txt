@@ -8,7 +8,9 @@
 ├── GUIDE_FOR_DUMMIES.md                   — подробный гайд для новичков: сбор датасета, Colab и CPU-запуск
 ├── AGENTS.md                              — правила проекта для Antigravity / AI-агентов
 ├── benchmark_ru_50.txt                    — 50 эталонных фраз для честного теста
-├── Colab_Combaine_and_Frankenstein.ipynb  — ноутбук для Google Colab (Tesla T4)
+├── Colab_Frankenstein_Simple.ipynb        — ПРОСТОЙ блокнот (только Франкенштейн: претрейн + файнтюн)
+├── Colab_Vocoders_Lab.ipynb               — ОТДЕЛЬНЫЙ блокнот для обучения и сравнения вокодеров
+├── Colab_Combaine_and_Frankenstein.ipynb  — полный стенд акустик и E2E музея (Coqui, Piper, Matcha, legacy)
 │
 ├── pc_tools/                              — УТИЛИТЫ ПОДГОТОВКИ ДАННЫХ (на ПК)
 │   ├── 01_prepare_denis.py                — чистка, возврат «ё», ударения, 22050 Гц (подходит для ЛЮБОГО голоса!)

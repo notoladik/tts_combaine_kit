@@ -101,19 +101,21 @@ python pc_tools/02_dump_sapi5_nikolai.py ^
 
 ## 4. Обучение в Google Colab (бесплатная видеокарта T4)
 
+### Какой ноутбук открывать в Google Colab?
+- **`Colab_Frankenstein_Simple.ipynb`** — если хочешь **без лишних настроек** обучить базовый претрейн «Франкенштейна» или дообучить свой голос (принимает как `dataset_pack.tar`, так и обычные `.zip` с `wavs/ + list.txt` или папку `/content/UPLOAD_HERE`).
+- **`Colab_Vocoders_Lab.ipynb`** — если хочешь отдельно обучить или сравнить вокодеры (`Vocos`, `iSTFTNet`, `WaveGlow`, `HiFi-GAN`, `BigVGAN v2`, `WORLD`).
+- **`Colab_Combaine_and_Frankenstein.ipynb`** — если хочешь посравнивать разные акустические и E2E движки музея (`DC-TTS`, `Tacotron 2`, `Piper`, `Matcha-TTS`, `Coqui` и т.д.).
+
 ### Подготовка на Google Диске
 1. Создай на Google Диске папку `MyDrive/tts_frankenstein`.
-2. Закинь туда:
-   - `dataset_pack.tar`
-   - `Colab_Combaine_and_Frankenstein.ipynb`
-   - `tts_combaine_kit.zip` (если репозиторий на GitHub приватный; если публичный — в Шаге 1 можно выбрать `CODE_SOURCE = "GitHub"`).
+2. Если готовил данные через скрипты на ПК — закинь туда `dataset_pack.tar` (либо просто передай ссылки на `.zip` в `DATASETS` / положи их в `/content/UPLOAD_HERE` прямо в Colab).
 
-### Порядок действий в Colab
-1. Открой `Colab_Combaine_and_Frankenstein.ipynb` в Google Colab.
+### Порядок действий в Colab (`Colab_Frankenstein_Simple.ipynb` или основном)
+1. Открой выбранный ноутбук в Google Colab (или через GitHub: ветка `patches`).
 2. Вверху выбери **`Runtime → Change runtime type → T4 GPU`**.
 3. Запускай ячейки по порядку кнопкой **Play** (слева от ячейки):
-   - **Шаг 1 (`Setup & Dependencies`)**: подключает Google Диск и ставит пакеты.
-   - **Шаг 2 (`Load Dataset, Autofix & Inspect Spectrum`)**: распаковывает твой `.tar` на быстрый SSD и показывает графики спектра. *(Если когда-то подкинешь кривой архив через `EXTRA_DATASETS`, включи галочку `AUTOFIX_AUDIO`.)*
+   - **Шаг 1 (`Setup & Dependencies`)**: подключает Google Диск и ставит базовые пакеты.
+   - **Шаг 2 (`Load Dataset`)**: принимает `.zip`, `/content/UPLOAD_HERE` или `dataset_pack.tar`, при включённом `AUTOFIX_AUDIO` перегоняет кривые WAV в `22050 Гц` моно и рисует спектры.
    - **Шаг 3 (`Launch TensorBoard`)**: открывает панель с графиками, матрицами внимания и аудио-примерами.
    - **Шаг 4 (`Select Engine / Vocoder & Begin Training!`)**:
      - Для создания базовой модели выбери `[Акустика] frankenstein`.
