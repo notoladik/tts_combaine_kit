@@ -77,7 +77,14 @@ def export_checkpoint_to_onnx(ckpt_path: str, onnx_out: str):
             ctx_feat, _, mel_post = self.tts.decoder(h_frame, frame_mask, timbre_bw_vec)
             z = torch.randn_like(mel_post) * noise_scale * frame_mask
             res_detail, _ = self.tts.post_flow(z, frame_mask, ctx_feat, timbre_bw_vec, reverse=True)
-            return (mel_post + res_detail) * frame_mask
+            mel_out = (mel_post + res_detail) * frame_mask
+
+            c0 = self.tts.retro_cutoff_bin
+            if c0 < self.tts.cfg.n_mels:
+                ch_idx = torch.arange(self.tts.cfg.n_mels, device=mel_out.device).view(1, -1, 1)
+                is_narrow = (bw_id == 0).view(-1, 1, 1) & (ch_idx >= min(c0 + 2, self.tts.cfg.n_mels))
+                mel_out = torch.where(is_narrow, torch.full_like(mel_out, -11.5129), mel_out)
+            return mel_out
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = FrankensteinConfig(**ckpt.get("config", {}))
@@ -95,15 +102,27 @@ def export_checkpoint_to_onnx(ckpt_path: str, onnx_out: str):
     bw = torch.tensor([1], dtype=torch.long)
     scales = torch.tensor([1.0, 1.0, 0.0, 0.4], dtype=torch.float32)
 
-    torch.onnx.export(
-        wrapper,
-        (dummy_phon, dummy_lang, sp_a, sp_b, alpha, pros, bw, scales),
-        onnx_out,
+    export_kw = dict(
         opset_version=17,
         input_names=["phoneme_ids", "lang_ids", "speaker_a", "speaker_b", "morph_alpha", "prosody_id", "bw_id", "scales"],
         output_names=["log_mel"],
         dynamic_axes={"phoneme_ids": {1: "t_text"}, "lang_ids": {1: "t_text"}, "log_mel": {2: "t_mel"}},
     )
+    try:
+        torch.onnx.export(
+            wrapper,
+            (dummy_phon, dummy_lang, sp_a, sp_b, alpha, pros, bw, scales),
+            onnx_out,
+            dynamo=False,
+            **export_kw,
+        )
+    except TypeError:
+        torch.onnx.export(
+            wrapper,
+            (dummy_phon, dummy_lang, sp_a, sp_b, alpha, pros, bw, scales),
+            onnx_out,
+            **export_kw,
+        )
     print(f"[ONNX] Модель экспортирована в {onnx_out}")
 
 

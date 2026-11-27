@@ -98,11 +98,13 @@ class BandwidthAwareMelLoss(nn.Module):
         self.n_mels = n_mels
         self.retro_cutoff_bin = retro_cutoff_bin
 
-    def build_freq_mask(self, batch_size: int, bw_id: torch.Tensor, device, dtype) -> torch.Tensor:
+    def build_freq_mask(self, batch_size: int, bw_id: torch.Tensor, device, dtype, narrow_high_weight: float = 0.25) -> torch.Tensor:
         freq_mask = torch.ones((batch_size, self.n_mels, 1), device=device, dtype=dtype)
         is_narrow = (bw_id == 0)
         if is_narrow.any():
-            freq_mask[is_narrow, self.retro_cutoff_bin :, :] = 0.0
+            # Не ставим 0.0 (иначе декодер выдаёт громкий неконтролируемый шум выше 7.6 кГц!),
+            # а даём мягкий вес 0.25, чтобы сеть спокойно выучила тихий спад как в обычном Tacotron 2.
+            freq_mask[is_narrow, self.retro_cutoff_bin :, :] = narrow_high_weight
         return freq_mask
 
     def forward(self, pred_mel: torch.Tensor, target_mel: torch.Tensor,

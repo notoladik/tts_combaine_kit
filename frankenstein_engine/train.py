@@ -248,6 +248,15 @@ def main():
                             vo = model.forward_train(**vb, use_flow=(step >= args.flow_start_step))
                             val_losses.append(float(vo["loss"]))
                             val_mels.append(float(vo["mel_post"]))
+                        # Сохраняем превью И для первого голоса (Денис), И для второго (Николай),
+                        # чтобы срыв внимания на любом из спикеров сразу было видно глазами!
+                        seen_spks = {}
+                        for vi_idx in range(len(val_ds)):
+                            spk_i = int(val_ds.rows[vi_idx]["speaker_id"])
+                            if spk_i not in seen_spks:
+                                seen_spks[spk_i] = vi_idx
+                            if len(seen_spks) >= 2:
+                                break
                         sample = collate_tts_batch([val_ds[0]])
                         sample = {k: v.to(device) for k, v in sample.items()}
                         v_out = model.forward_train(**sample, use_flow=(step >= args.flow_start_step))
@@ -269,6 +278,20 @@ def main():
                         model.retro_cutoff_bin,
                         step,
                     )
+                    for spk_i, vi_idx in seen_spks.items():
+                        if vi_idx == 0:
+                            continue
+                        with torch.no_grad():
+                            sb2 = {k: v.to(device) for k, v in collate_tts_batch([val_ds[vi_idx]]).items()}
+                            vo2 = model.forward_train(**sb2, use_flow=(step >= args.flow_start_step))
+                        save_preview_plot(
+                            ckpt_dir / "previews" / f"preview_spk{spk_i}_step_{step:06d}.png",
+                            sb2["target_mel"][0].cpu().numpy(),
+                            vo2["pred_mel"][0].cpu().numpy(),
+                            vo2["attn"][0].cpu().numpy(),
+                            model.retro_cutoff_bin,
+                            step,
+                        )
                     if tb_writer is not None:
                         tb_writer.add_scalar("val/loss", mean_val_loss, step)
                         tb_writer.add_scalar("val/mel_post", float(np.mean(val_mels)), step)

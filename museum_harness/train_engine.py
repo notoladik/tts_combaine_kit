@@ -40,6 +40,14 @@ from museum_harness.autopatch_legacy_repos import LEGACY_REPOS, FORK_REPO_NAMES,
 AVAILABLE_ENGINES = [
     "frankenstein",
     "frankenstein_finetune",
+    "museum:dc_tts",
+    "museum:tacotron2",
+    "museum:forward_tacotron",
+    "vocoder:vocos",
+    "vocoder:hifigan_v1",
+    "vocoder:hifigan_v2",
+    "vocoder:melgan",
+    "vocoder:pwg",
     *[f"coqui:{k}" for k in MUSEUM_MODELS.keys()],
     *[f"coqui_vocoder:{k}" for k in MUSEUM_VOCODERS.keys()],
     "legacy:glow_tts",
@@ -57,7 +65,6 @@ AVAILABLE_ENGINES = [
     "legacy:waveglow",
     "legacy:istftnet",
     "legacy:lpcnet",
-    "vocoder:vocos",
     "piper",
     "matcha_tts",
 ]
@@ -287,36 +294,45 @@ def run_legacy(repo_key: str, args):
         print(f"Канонические списки IPA лежат в {cfg_out}, папка под веса на Диске: {run_out}")
 
 
-def run_vocos_train(args):
-    """Подготовка конфига и списка файлов для обучения лёгкого iSTFT-вокодера Vocos (22050 Гц, 80 мел)."""
-    _run([sys.executable, "-m", "pip", "install", "-q", "vocos"])
-    ds_root = Path(args.data_root)
-    cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
-    export_classic_filelists(ds_root, cfg_out)
+def run_museum_acoustic(arch: str, args):
+    run_out = Path(args.drive_dir) / "museum_runs" / f"museum_{arch}"
+    cmd = [
+        sys.executable, "-m", "museum_engines.train_acoustic",
+        "--arch", arch,
+        "--data-root", args.data_root,
+        "--ckpt-dir", str(run_out),
+        "--batch-size", str(min(args.batch_size, 16)),
+        "--lr", str(args.lr),
+        "--start-from", args.start_from,
+        "--max-steps", str(args.max_steps),
+        "--warmup-steps", str(args.warmup_steps),
+        "--warmup-speaker-id", str(args.warmup_speaker_id),
+        "--save-every", str(args.save_every),
+        "--eval-every", str(args.eval_every),
+    ]
+    if args.scale_lr_by_batch:
+        cmd.append("--scale-lr-by-batch")
+    if args.lr_decay:
+        cmd.append("--lr-decay")
+    _run(cmd)
 
-    run_out = Path(args.drive_dir) / "museum_runs" / "vocos"
-    run_out.mkdir(parents=True, exist_ok=True)
-    for split in ("train", "val"):
-        src = cfg_out / f"{split}_multispeaker_ipa.txt"
-        wavs = [l.split("|", 1)[0] for l in src.read_text(encoding="utf-8").splitlines() if l.strip()]
-        (run_out / f"filelist_{split}.txt").write_text("\n".join(wavs) + "\n", encoding="utf-8")
 
-    vocos_cfg = {
-        "sample_rate": 22050,
-        "n_fft": 1024,
-        "hop_length": 256,
-        "n_mels": 80,
-        "f_min": 0.0,
-        "f_max": 11025.0,
-        "filelist_train": str(run_out / "filelist_train.txt"),
-        "filelist_val": str(run_out / "filelist_val.txt"),
-        "output_dir": str(run_out),
-        "batch_size": min(args.batch_size, 16),
-    }
-    cfg_path = run_out / "vocos_canonical.json"
-    cfg_path.write_text(json.dumps(vocos_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"[Vocos] Списки WAV и канонический конфиг 22.05 кГц сохранены в {cfg_path}.")
-    print("Для обучения полного Vocos клонируй https://github.com/gemelo-ai/vocos и передай filelist_train/filelist_val.")
+def run_vocoder_train(arch: str, args):
+    run_out = Path(args.drive_dir) / "museum_runs" / f"vocoder_{arch}"
+    onnx_out = Path(args.drive_dir) / "vocoders" / f"{arch}_22k.onnx"
+    cmd = [
+        sys.executable, "-m", "museum_engines.train_vocoders",
+        "--arch", arch,
+        "--data-root", args.data_root,
+        "--out-dir", str(run_out),
+        "--onnx-out", str(onnx_out),
+        "--batch-size", str(min(args.batch_size, 16)),
+        "--lr", str(args.lr),
+        "--max-steps", str(args.max_steps),
+        "--save-every", str(args.save_every),
+        "--eval-every", str(args.eval_every),
+    ]
+    _run(cmd)
 
 
 def run_modern_standalone(target: str, args):
@@ -385,14 +401,16 @@ def main():
         run_frankenstein(args)
     elif eng == "frankenstein_finetune":
         run_frankenstein_finetune(args)
+    elif eng.startswith("museum:"):
+        run_museum_acoustic(eng.split(":", 1)[1], args)
+    elif eng.startswith("vocoder:"):
+        run_vocoder_train(eng.split(":", 1)[1], args)
     elif eng.startswith("coqui:"):
         run_coqui(eng.split(":", 1)[1], args)
     elif eng.startswith("coqui_vocoder:"):
         run_coqui_vocoder(eng.split(":", 1)[1], args)
     elif eng.startswith("legacy:"):
         run_legacy(eng.split(":", 1)[1], args)
-    elif eng == "vocoder:vocos":
-        run_vocos_train(args)
     elif eng in ("piper", "matcha_tts"):
         run_modern_standalone(eng, args)
 

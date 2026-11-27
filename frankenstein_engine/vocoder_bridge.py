@@ -20,6 +20,28 @@ from .config import FrankensteinConfig
 from .mel_and_mask import build_mel_basis
 
 
+def build_htk_unnorm_mel_basis(sr: int, n_fft: int, n_mels: int, fmin: float, fmax: float) -> np.ndarray:
+    """Строит ненормированную HTK-матрицу мел-фильтров (совместимую с torchaudio / Vocos 24kHz)."""
+    def hz_to_htk(f):
+        return 2595.0 * np.log10(1.0 + np.asarray(f, dtype=np.float64) / 700.0)
+
+    def htk_to_hz(m):
+        return 700.0 * (10.0 ** (np.asarray(m, dtype=np.float64) / 2595.0) - 1.0)
+
+    n_freqs = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_freqs)
+    mel_pts = np.linspace(float(hz_to_htk(fmin)), float(hz_to_htk(fmax)), n_mels + 2)
+    hz_pts = htk_to_hz(mel_pts)
+
+    weights = np.zeros((n_mels, n_freqs), dtype=np.float32)
+    for i in range(n_mels):
+        lower, center, upper = hz_pts[i], hz_pts[i + 1], hz_pts[i + 2]
+        up_slope = (fft_freqs - lower) / max(center - lower, 1e-8)
+        down_slope = (upper - fft_freqs) / max(upper - center, 1e-8)
+        weights[i] = np.maximum(0.0, np.minimum(up_slope, down_slope))
+    return weights
+
+
 def resolve_remote_or_local_file(source: str, cache_dir: Path, default_name: str) -> Path:
     """
     Принимает локальный путь, URL (http/https) или Google Drive ID (как в Colab-пайплайнах)
@@ -189,25 +211,59 @@ class ModularVocoderBridge:
         return device
 
     def _load_bigvgan_pt(self, repo_id: str, device: str):
+        import os
         import sys
         import subprocess
+        import torch
+        from huggingface_hub import hf_hub_download
+
         cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
+        repo_dir = cache_dir / "BigVGAN"
         try:
             import bigvgan
         except ImportError:
-            repo_dir = cache_dir / "BigVGAN"
             if not repo_dir.exists():
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 subprocess.run(
                     ["git", "clone", "--depth", "1", "https://github.com/NVIDIA/BigVGAN.git", str(repo_dir)],
                     check=True,
                 )
-            sys.path.insert(0, str(repo_dir))
+            if str(repo_dir) not in sys.path:
+                sys.path.insert(0, str(repo_dir))
             import bigvgan
 
         dev = self._pick_device(device)
-        model = bigvgan.BigVGAN.from_pretrained(repo_id.strip() or "nvidia/bigvgan_v2_22khz_80band_256x", use_cuda_kernel=False)
-        model.remove_weight_norm()
+        target_repo = repo_id.strip() or "nvidia/bigvgan_v2_22khz_80band_256x"
+
+        # Грузим config.json и bigvgan_generator.pt напрямую через hf_hub_download,
+        # чтобы обойти несовместимость BigVGAN._from_pretrained(proxies, resume_download)
+        # со свежими версиями huggingface_hub в Python 3.13 / Colab.
+        if os.path.isdir(target_repo):
+            config_file = str(Path(target_repo) / "config.json")
+            model_file = str(Path(target_repo) / "bigvgan_generator.pt")
+        else:
+            config_file = hf_hub_download(repo_id=target_repo, filename="config.json")
+            model_file = hf_hub_download(repo_id=target_repo, filename="bigvgan_generator.pt")
+
+        class _AttrDict(dict):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.__dict__ = self
+
+        h = _AttrDict(json.loads(Path(config_file).read_text(encoding="utf-8")))
+        bv_cls = getattr(bigvgan, "BigVGAN", None)
+        if bv_cls is None:
+            from bigvgan.bigvgan import BigVGAN as bv_cls
+        model = bv_cls(h, use_cuda_kernel=False)
+        ckpt = torch.load(model_file, map_location=dev, weights_only=False)
+        state = ckpt.get("generator", ckpt)
+        try:
+            model.load_state_dict(state)
+            model.remove_weight_norm()
+        except RuntimeError:
+            model.remove_weight_norm()
+            model.load_state_dict(state)
+
         self.pt_model = model.eval().to(dev)
         self.pt_kind = "bigvgan_pt"
         self.pt_device = dev
@@ -243,6 +299,7 @@ class ModularVocoderBridge:
         from models import Generator
 
         h = AttrDict(json.loads(cfg_path.read_text(encoding="utf-8")))
+        self._hifigan_fmax = float(getattr(h, "fmax", 8000.0) or 8000.0)
         dev = self._pick_device(device)
         gen = Generator(h).to(dev)
         state = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
@@ -287,8 +344,19 @@ class ModularVocoderBridge:
         self.pt_kind = "waveglow_pt"
         self.pt_device = dev
 
+    def _convert_mel_fmax_to_8k(self, log_mel_2d: np.ndarray) -> np.ndarray:
+        """Пересчитывает наш канонический лог-мел [80, T] (fmax=11025 Гц) в сетку fmax=8000 Гц для WaveGlow и классического HiFi-GAN."""
+        if self.cfg.fmax <= 8200.0:
+            return log_mel_2d.astype(np.float32)
+        b_full, _ = build_mel_basis(self.cfg.sample_rate, self.cfg.n_fft, self.cfg.n_mels, self.cfg.fmin, self.cfg.fmax)
+        pinv_full = np.linalg.pinv(b_full)
+        mag_22 = np.maximum(1e-6, pinv_full @ np.exp(log_mel_2d.astype(np.float32)))
+        b_8k, _ = build_mel_basis(self.cfg.sample_rate, self.cfg.n_fft, self.cfg.n_mels, self.cfg.fmin, 8000.0)
+        mel_8k = np.maximum(1e-5, b_8k @ mag_22)
+        return np.log(mel_8k).astype(np.float32)
+
     def _convert_80mel22k_to_100mel24k(self, log_mel_2d: np.ndarray) -> np.ndarray:
-        """Адаптирует канонический [80, T] (22.05 кГц) под вход предобученного charactr/vocos-mel-24khz [100, T_24k]."""
+        """Адаптирует канонический Slaney [80, T] (22.05 кГц) в ненормированный HTK [100, T_24k] для charactr/vocos-mel-24khz."""
         from scipy.ndimage import zoom
         b22, _ = build_mel_basis(self.cfg.sample_rate, self.cfg.n_fft, self.cfg.n_mels, self.cfg.fmin, self.cfg.fmax)
         pinv22 = np.linalg.pinv(b22)  # [513, 80]
@@ -298,11 +366,11 @@ class ModularVocoderBridge:
         freq_ratio = 11025.0 / 12000.0
         n_bins_24 = int(round(513 * freq_ratio))
         mag_sub = zoom(mag_22, (n_bins_24 / 513.0, 24000.0 / 22050.0), order=1)
-        mag_24 = np.full((513, mag_sub.shape[1]), 1e-6, dtype=np.float32)
-        mag_24[:n_bins_24, :] = np.maximum(1e-6, mag_sub)
+        mag_24 = np.full((513, mag_sub.shape[1]), 1e-7, dtype=np.float32)
+        mag_24[:n_bins_24, :] = np.maximum(1e-7, mag_sub)
 
-        b24, _ = build_mel_basis(24000, 1024, 100, 0.0, 12000.0)
-        mel_100 = np.maximum(1e-5, b24 @ mag_24)
+        b24_htk = build_htk_unnorm_mel_basis(24000, 1024, 100, 0.0, 12000.0)
+        mel_100 = np.maximum(1e-7, b24_htk @ mag_24)
         return np.log(mel_100).astype(np.float32)
 
     def decode(self, log_mel_2d: np.ndarray) -> np.ndarray:
@@ -322,12 +390,16 @@ class ModularVocoderBridge:
                     wav_24k = self.pt_model.decode(mel_t).squeeze().cpu().numpy()
                     wav = resample_poly(wav_24k, 147, 160).astype(np.float32)  # 24000 * 147 / 160 == 22050
                 elif self.pt_kind == "waveglow_pt":
-                    # WaveGlow обучен на fmax=8000, но принимает [B, 80, T] при 22050 Гц и hop=256
-                    mel_t = torch.from_numpy(log_mel_2d[None, :, :].astype(np.float32)).to(self.pt_device)
+                    mel_8k = self._convert_mel_fmax_to_8k(log_mel_2d)
+                    mel_t = torch.from_numpy(mel_8k[None, :, :]).to(self.pt_device)
                     wav = self.pt_model.infer(mel_t, sigma=0.666).squeeze().cpu().numpy()
+                elif self.pt_kind == "hifigan_pt":
+                    mel_in = self._convert_mel_fmax_to_8k(log_mel_2d) if getattr(self, "_hifigan_fmax", 8000.0) <= 8200.0 else log_mel_2d.astype(np.float32)
+                    mel_t = torch.from_numpy(mel_in[None, :, :]).to(self.pt_device)
+                    wav = self.pt_model(mel_t).squeeze().cpu().numpy()
                 else:
                     mel_t = torch.from_numpy(log_mel_2d[None, :, :].astype(np.float32)).to(self.pt_device)
-                    if self.pt_kind in ("hifigan_pt", "bigvgan_pt"):
+                    if self.pt_kind == "bigvgan_pt":
                         wav = self.pt_model(mel_t).squeeze().cpu().numpy()
                     else:
                         wav = self.pt_model.decode(mel_t).squeeze().cpu().numpy()

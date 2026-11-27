@@ -120,14 +120,13 @@ def synth_frankenstein_variants(
                     morph_alpha=alpha,
                     noise_scale=0.45,
                 )["mel"][0].cpu().numpy()
-                if name == "frankenstein_nikolai_wide":
+                if name == "frankenstein_denis" and saved_mel is None:
                     saved_mel = mel
                 wav = voc.decode(mel)
                 out_wav = out_dir / f"{name}.wav"
                 sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
                 results.append((name, out_wav))
         return results, saved_mel
-
     if onnx_path and onnx_path.exists():
         import onnxruntime as ort
         sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
@@ -199,6 +198,49 @@ def synth_coqui_museum(
     return results
 
 
+def synth_museum_engines(
+    text_stressed: str,
+    museum_runs_dir: Path,
+    vocoder_bridge: ModularVocoderBridge,
+    out_dir: Path,
+    device: str = "auto",
+) -> List[Tuple[str, Path]]:
+    """Ищет обученные чистые PyTorch-модели `museum_*` (dc_tts, tacotron2, forward_tacotron) и синтезирует речь."""
+    results: List[Tuple[str, Path]] = []
+    if not museum_runs_dir.exists():
+        return results
+    try:
+        import torch
+        from museum_engines.train_acoustic import build_acoustic_model
+    except Exception:
+        return results
+
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    cfg = FrankensteinConfig()
+    _, pids, _ = text_to_phonemes_and_ids(text_stressed)
+    p_t = torch.tensor([pids], dtype=torch.long, device=dev)
+
+    for arch in ("dc_tts", "tacotron2", "forward_tacotron"):
+        run_dir = museum_runs_dir / f"museum_{arch}"
+        ckpt_p = (run_dir / "best_val.pt") if (run_dir / "best_val.pt").exists() else (run_dir / "latest.pt")
+        if not ckpt_p.exists():
+            continue
+        try:
+            ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+            m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
+            model = build_acoustic_model(arch, m_cfg).to(dev).eval()
+            model.load_state_dict(ck["model"])
+            for spk_id, spk_tag, bw_id in [(0, "denis", 1), (1, "nikolai_wide", 1)]:
+                mel = model.infer(p_t, speaker_id=spk_id, bw_id=bw_id)["mel"][0].cpu().numpy()
+                wav = vocoder_bridge.decode(mel)
+                out_wav = out_dir / f"museum_{arch}_{spk_tag}.wav"
+                sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
+                results.append((f"museum_{arch}_{spk_tag}", out_wav))
+        except Exception as exc:
+            print(f"[Museum skip {arch}] {exc}")
+    return results
+
+
 def compare_vocoders_on_mel(
     mel_2d: np.ndarray,
     out_dir: Path,
@@ -232,7 +274,6 @@ def compare_vocoders_on_mel(
             sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
             results.append((f"vocoder_cmp__{vp.stem}", out_wav))
     return results
-
 
 def write_custom_html(text: str, stressed: str, items: List[Tuple[str, Path]], out_html: Path):
     rows = []
@@ -311,6 +352,9 @@ def run_once(args, raw_text: str):
     all_items.extend(fr_items)
 
     if args.museum_runs:
+        all_items.extend(
+            synth_museum_engines(stressed, Path(args.museum_runs), voc_bridge, out_dir, device=args.device)
+        )
         all_items.extend(
             synth_coqui_museum(phon_str, Path(args.museum_runs), out_dir, speaker_name=args.coqui_speaker)
         )

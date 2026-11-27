@@ -50,17 +50,19 @@ class FrankensteinTTS(nn.Module):
 
     def _compute_mas_alignment(self, target_mel: torch.Tensor, mu_prior: torch.Tensor,
                                logs_prior: torch.Tensor, attn_mask: torch.Tensor, bw_id: torch.Tensor) -> torch.Tensor:
-        """Считает лог-правдоподобие Гаусса между мелом и фонемным энкодером, игнорируя срез >7.2 кГц у Николая."""
-        # Маска частот [B, n_mels, 1]: для узкополосных сэмплов (bw_id == 0) не учитываем пустые верха!
-        freq_w = self.mel_loss_fn.build_freq_mask(target_mel.size(0), bw_id, target_mel.device, target_mel.dtype)
+        """Считает лог-правдоподобие Гаусса между мелом и фонемным энкодером, честно маскируя все слагаемые выше 7.6 кГц."""
+        # Строгая маска 1.0 / 0.0 [B, n_mels, 1]: маскируем И y, И inv_var, И const_term,
+        # чтобы нули в y[:, 70:80] не давали ложный штраф (0 - mu)^2 * inv_var и не срывали MAS Николая!
+        freq_w = self.mel_loss_fn.build_freq_mask(
+            target_mel.size(0), bw_id, target_mel.device, target_mel.dtype, narrow_high_weight=0.0
+        )
         y = target_mel * freq_w  # [B, C, T_mel]
 
-        inv_var = torch.exp(-2.0 * logs_prior)  # [B, C, T_text]
-        # Раскрываем квадрат: -0.5 * (log(2*pi) + 2*logs + (y - mu)^2 * inv_var)
-        const_term = torch.sum((logs_prior + 0.5 * math.log(2.0 * math.pi)), dim=1, keepdim=True)  # [B, 1, T_text]
-        mu2_term = 0.5 * torch.sum(mu_prior * mu_prior * inv_var, dim=1, keepdim=True)             # [B, 1, T_text]
-        cross_term = torch.matmul((mu_prior * inv_var).transpose(1, 2), y)                         # [B, T_text, T_mel]
-        y2_term = 0.5 * torch.matmul(inv_var.transpose(1, 2), y * y)                               # [B, T_text, T_mel]
+        inv_var = torch.exp(-2.0 * logs_prior) * freq_w  # [B, C, T_text]
+        const_term = torch.sum((logs_prior + 0.5 * math.log(2.0 * math.pi)) * freq_w, dim=1, keepdim=True)  # [B, 1, T_text]
+        mu2_term = 0.5 * torch.sum(mu_prior * mu_prior * inv_var, dim=1, keepdim=True)                     # [B, 1, T_text]
+        cross_term = torch.matmul((mu_prior * inv_var).transpose(1, 2), y)                                 # [B, T_text, T_mel]
+        y2_term = 0.5 * torch.matmul(inv_var.transpose(1, 2), y * y)                                       # [B, T_text, T_mel]
 
         log_prob = cross_term - y2_term - (const_term + mu2_term).transpose(1, 2)
         return maximum_path(log_prob, attn_mask.squeeze(1))
@@ -102,8 +104,10 @@ class FrankensteinTTS(nn.Module):
         loss_f0 = F.smooth_l1_loss(f0_pred, f0_phon_gt, reduction="sum") / t_denom
         loss_en = F.smooth_l1_loss(en_pred, en_phon_gt, reduction="sum") / t_denom
 
-        # Приоритетный лосс Гаусса для схождения энкодера под MAS
-        freq_w = self.mel_loss_fn.build_freq_mask(target_mel.size(0), bw_id, target_mel.device, target_mel.dtype)
+        # Приоритетный лосс Гаусса для схождения энкодера под MAS (строго по рабочей полосе)
+        freq_w = self.mel_loss_fn.build_freq_mask(
+            target_mel.size(0), bw_id, target_mel.device, target_mel.dtype, narrow_high_weight=0.0
+        )
         mu_frame = torch.matmul(mu_prior, attn)
         logs_frame = torch.matmul(logs_prior, attn)
         prior_mask = freq_w * frame_mask
@@ -167,8 +171,8 @@ class FrankensteinTTS(nn.Module):
         phoneme_ids: torch.Tensor,
         lang_ids: torch.Tensor,
         speaker_id: int = 0,
-        prosody_id: int = 0,
-        bw_id: int = 1,
+        prosody_id: Optional[int] = None,
+        bw_id: Optional[int] = None,
         morph_speaker_b: Optional[int] = None,
         morph_alpha: float = 0.0,
         speaker_weights: Optional[Dict[int, float]] = None,
@@ -179,12 +183,15 @@ class FrankensteinTTS(nn.Module):
         noise_scale: float = 0.5,
     ) -> Dict[str, torch.Tensor]:
         """
-        Синтез мел-спектрограммы с развязкой тембра/просодии/полосы и морфингом голосов:
-        - morph_alpha = 0.5 (speaker_id=0, morph_speaker_b=1) -> Киборг 50/50 Денис+Николай
-        - morph_alpha = 1.25 (speaker_id=0, morph_speaker_b=1) -> Гипер-ретро Николай 125%!
-        - speaker_weights = {0: 0.5, 1: 0.5} или {1: 2.0} -> векторная арифметика спикеров
-          (по аналогии с Uberduck speaker_weighting: avg + sum(w_i * (emb_i - avg)))!
+        Синтез мел-спектрограммы без путаницы параметров:
+        если prosody_id / bw_id не переданы явно, они автоматически подбираются под выбранного спикера
+        (для speaker_id=1 Николая родной bw_id=0, для остальных bw_id=1).
         """
+        if prosody_id is None:
+            prosody_id = int(speaker_id) if int(speaker_id) < self.cfg.n_prosodies else 0
+        if bw_id is None:
+            bw_id = 0 if (int(speaker_id) == 1 and morph_speaker_b is None and not speaker_weights) else 1
+
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
         text_lengths = torch.full((b,), t_text, dtype=torch.long, device=device)
@@ -236,6 +243,20 @@ class FrankensteinTTS(nn.Module):
             mel_out = (mel_post + res_detail) * frame_mask
         else:
             mel_out = mel_post
+
+        # Гасим необученный высокочастотный шум (>7.6..8.0 кГц) в режиме узкой ретро-полосы (bw_id == 0),
+        # чтобы ни один вокодер не свистел на верхах Николая!
+        if int(bw_id) == 0 and self.retro_cutoff_bin < self.cfg.n_mels:
+            c0 = self.retro_cutoff_bin
+            silence_floor = -11.5129
+            if c0 + 2 < self.cfg.n_mels:
+                mel_out[:, c0, :] = 0.65 * mel_out[:, c0, :] + 0.35 * silence_floor
+                mel_out[:, c0 + 1, :] = 0.25 * mel_out[:, c0 + 1, :] + 0.75 * silence_floor
+                mel_out[:, c0 + 2 :, :] = silence_floor
+            else:
+                mel_out[:, c0:, :] = silence_floor
+            mel_post = mel_post.clone()
+            mel_post[:, min(c0 + 2, self.cfg.n_mels) :, :] = silence_floor
 
         return {"mel": mel_out, "mel_post": mel_post, "durations": durations, "f0_semi": f0_mod, "attn": attn}
 
