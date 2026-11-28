@@ -69,12 +69,13 @@
 - `frankenstein_engine/` — ядро модели (`config.py`, `frontend_ru.py`, `mel_and_mask.py`, `mas_aligner.py`, `modules.py`, `model.py`, `dataset.py`, `train.py`, `finetune_new_voice.py`, `vocoder_bridge.py`, `export_and_infer_onnx.py`).
 - `museum_engines/` — чистые PyTorch 2.x модели музея (`common_vocoder_losses.py`, `vocos_22k.py`, `gan_vocoders.py`, `train_vocoders.py`, `dc_tts.py`, `tacotron2.py`, `forward_tacotron.py`, `train_acoustic.py`).
 - `pc_tools/` — утилиты для домашнего Windows ПК (`01_prepare_denis.py`, `02_dump_sapi5_nikolai.py`, `03_pack_for_colab.py`, `phonetic_drill_ru.txt`).
-- `museum_harness/` — единый лаунчер, загрузчик и патчи (`colab_dataset_loader.py`, `train_engine.py`, `infer_custom_text.py`, `standalone_runners.py`, `autopatch_legacy_repos.py`, `coqui_museum_runner.py`, `render_blind_matrix_html.py`).
+- `museum_harness/` — единый лаунчер, загрузчик и патчи (`colab_dataset_loader.py`, `spec_plots.py`, `train_engine.py`, `infer_custom_text.py`, `standalone_runners.py`, `autopatch_legacy_repos.py`, `coqui_museum_runner.py`, `render_blind_matrix_html.py`).
 - `benchmark_ru_50.txt` — 50 неизменных русских тестовых фраз (новости, длинные 35+ слов, вопросы ИК-3, шипящие/омографы, латиница).
 - Ноутбуки Google Colab T4:
   - `Colab_Frankenstein_Simple.ipynb` — минималистичный блокнот в стиле Uberduck (только «Франкенштейн»: простой вход `.zip` / `UPLOAD_HERE` / `.tar`, претрейн и дообучение).
-  - `Colab_Vocoders_Lab.ipynb` — отдельное обучение и слепое сравнение вокодеров с экспортом в `.onnx`.
+  - `Colab_Vocoders_Lab.ipynb` — отдельное обучение и слепое сравнение вокодеров с экспортом в `.onnx` и спектрограммами.
   - `Colab_Combaine_and_Frankenstein.ipynb` — полный стенд сравнения акустических и E2E моделей музея.
+  - `Colab_Inference.ipynb` — отдельный чистый блокнот инференса (озвучка, морфинг, сетка движков/вокодеров, `Log-Mel + MAS + Waveform` и просмотр превью с обучения).
 
 **Текущий статус**:
 - На ПК уже подготовлены датасеты `denis_clean/` (`1114` клипов, `1.35 ч`, с ударениями `silero-stress`) и `nikolai_raw/` (`2598` валидных клипов `ELAN TTS Russian (Nicolai 16Khz)`, `4.80 ч`, с ударениями `silero-stress`; сборка `dataset_pack.tar` через `03_pack_for_colab.py` запускается одной командой).

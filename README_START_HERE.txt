@@ -11,6 +11,7 @@
 ├── Colab_Frankenstein_Simple.ipynb        — ПРОСТОЙ блокнот (только Франкенштейн: претрейн + файнтюн)
 ├── Colab_Vocoders_Lab.ipynb               — ОТДЕЛЬНЫЙ блокнот для обучения и сравнения вокодеров
 ├── Colab_Combaine_and_Frankenstein.ipynb  — полный стенд акустик и E2E музея (Coqui, Piper, Matcha, legacy)
+├── Colab_Inference.ipynb                  — ОТДЕЛЬНЫЙ блокнот инференса (озвучка, морфинг и спектрограммы)
 │
 ├── pc_tools/                              — УТИЛИТЫ ПОДГОТОВКИ ДАННЫХ (на ПК)
 │   ├── 01_prepare_denis.py                — чистка, возврат «ё», ударения, 22050 Гц (подходит для ЛЮБОГО голоса!)

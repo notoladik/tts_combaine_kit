@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 
 from frankenstein_engine.config import FrankensteinConfig
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
+from museum_harness.spec_plots import save_vocoder_mel_preview
 from museum_engines.common_vocoder_losses import (
     WavMelSegmentDataset,
     MultiResolutionSTFTLoss,
@@ -157,9 +158,20 @@ def main():
                         vf = gen(vm)
                         ml = min(vw.size(-1), vf.size(-1))
                         val_stft.append(float(stft_loss_fn(vf[..., :ml], vw[..., :ml])))
-                        if vi == 0 and tb:
-                            tb.add_audio("val/gen", vf[0].cpu(), step, sample_rate=cfg.sample_rate)
-                            tb.add_audio("val/real", vw[0].cpu(), step, sample_rate=cfg.sample_rate)
+                        if vi == 0:
+                            fake_mel_np = mel_ext(vf[..., :ml].squeeze(1))[0].cpu().numpy()
+                            save_vocoder_mel_preview(
+                                out_dir / "previews" / f"preview_{step:06d}.png",
+                                vm[0].cpu().numpy(),
+                                fake_mel_np,
+                                mel_ext.retro_cutoff_bin,
+                                step,
+                                arch=args.arch,
+                                tb_writer=tb,
+                            )
+                            if tb:
+                                tb.add_audio("val/gen", vf[0].cpu(), step, sample_rate=cfg.sample_rate)
+                                tb.add_audio("val/real", vw[0].cpu(), step, sample_rate=cfg.sample_rate)
                 mean_v = float(np.mean(val_stft))
                 is_best = mean_v < best_val
                 if is_best:

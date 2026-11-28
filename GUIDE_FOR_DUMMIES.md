@@ -105,6 +105,7 @@ python pc_tools/02_dump_sapi5_nikolai.py ^
 - **`Colab_Frankenstein_Simple.ipynb`** — если хочешь **без лишних настроек** обучить базовый претрейн «Франкенштейна» или дообучить свой голос (принимает как `dataset_pack.tar`, так и обычные `.zip` с `wavs/ + list.txt` или папку `/content/UPLOAD_HERE`).
 - **`Colab_Vocoders_Lab.ipynb`** — если хочешь отдельно обучить или сравнить вокодеры (`Vocos`, `iSTFTNet`, `WaveGlow`, `HiFi-GAN`, `BigVGAN v2`, `WORLD`).
 - **`Colab_Combaine_and_Frankenstein.ipynb`** — если хочешь посравнивать разные акустические и E2E движки музея (`DC-TTS`, `Tacotron 2`, `Piper`, `Matcha-TTS`, `Coqui` и т.д.).
+- **`Colab_Inference.ipynb`** — отдельный чистый блокнот **только для инференса** (озвучка без скачивания датасета: `Log-Mel + MAS + Waveform`, сравнение движков/вокодеров и просмотр вал-спектрограмм `previews/*.png` с обучения).
 
 ### Подготовка на Google Диске
 1. Создай на Google Диске папку `MyDrive/tts_frankenstein`.

@@ -146,6 +146,7 @@ def main():
                     ckpt_dir / "previews" / f"preview_{step:06d}.png",
                     sample_b["target_mel"][0].cpu().numpy(),
                     pred_np, attn_np, model.retro_cutoff_bin, step,
+                    title_prefix=args.arch, tb_writer=tb, tb_tag="val/mel_and_attn",
                 )
                 if tb:
                     tb.add_scalar("val/loss", mean_v, step)

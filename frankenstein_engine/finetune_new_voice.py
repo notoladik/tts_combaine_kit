@@ -19,7 +19,8 @@ from torch.utils.data import DataLoader
 from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, precompute_features
 from .model import FrankensteinTTS
-from .vocoder_bridge import resolve_remote_or_local_file
+from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
+from museum_harness.spec_plots import save_mel_attn_preview
 
 
 def main():
@@ -31,6 +32,7 @@ def main():
     ap.add_argument("--init-from", type=int, default=0, help="Чей тембр взять за основу: 0=живой человек, 1=ретро-TTS")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-4)
     args = ap.parse_args()
@@ -124,6 +126,27 @@ def main():
                 print(f"[finetune spk={args.target_speaker_id} | шаг {step:05d}/{args.steps}] loss={float(loss):.4f}")
                 if tb:
                     tb.add_scalar("finetune/loss", float(loss), step)
+            if step % args.eval_every == 0:
+                pred_mel_np = out["pred_mel"][0].detach().float().cpu().numpy()
+                tgt_mel_np = batch["target_mel"][0].detach().float().cpu().numpy()
+                attn_np = out["attn"][0].detach().float().cpu().numpy()
+                save_mel_attn_preview(
+                    out_p.parent / "previews" / f"finetune_spk{args.target_speaker_id}_step_{step:06d}.png",
+                    tgt_mel_np,
+                    pred_mel_np,
+                    attn_np,
+                    model.retro_cutoff_bin,
+                    step,
+                    title_prefix=f"finetune spk{args.target_speaker_id}",
+                    tb_writer=tb,
+                    tb_tag="finetune/mel_and_attn",
+                )
+                if tb:
+                    try:
+                        wav_p = mel_to_wav_griffin_lim(pred_mel_np, model.cfg, n_iter=24)
+                        tb.add_audio("finetune/sample_audio", wav_p[None, :], step, sample_rate=model.cfg.sample_rate)
+                    except Exception:
+                        pass
             if step % args.save_every == 0:
                 _save()
 

@@ -26,6 +26,7 @@ from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler, precompute_features
 from .model import FrankensteinTTS
 from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
+from museum_harness.spec_plots import save_mel_attn_preview
 
 
 def _safe_copy_to_drive(stage_file: Path, dst_file: Path):
@@ -72,30 +73,19 @@ def save_checkpoint_rotated(ckpt_dir: Path, step: int, model: FrankensteinTTS,
 
 
 def save_preview_plot(out_png: Path, target_mel: np.ndarray, pred_mel: np.ndarray,
-                      attn: np.ndarray, retro_bin: int, step: int):
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return
-
-    fig, axes = plt.subplots(1, 3, figsize=(13, 3.6), dpi=110)
-    axes[0].imshow(target_mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[0].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
-    axes[0].set_title(f"Оригинал (шаг {step})")
-
-    axes[1].imshow(pred_mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[1].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
-    axes[1].set_title("Предсказанный мел (пунктир = срез)")
-
-    axes[2].imshow(attn, origin="lower", aspect="auto", cmap="viridis")
-    axes[2].set_title("Диагональ MAS (фонемы × кадры)")
-
-    plt.tight_layout()
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(out_png))
-    plt.close(fig)
+                      attn: np.ndarray, retro_bin: int, step: int,
+                      title_prefix: str = "", tb_writer=None, tb_tag: str = "val/mel_and_attn"):
+    save_mel_attn_preview(
+        out_png=out_png,
+        target_mel=target_mel,
+        pred_mel=pred_mel,
+        attn=attn,
+        retro_bin=retro_bin,
+        step=step,
+        title_prefix=title_prefix,
+        tb_writer=tb_writer,
+        tb_tag=tb_tag,
+    )
 
 
 def compute_lr_for_step(base_lr: float, step: int, max_steps: int, use_decay: bool) -> float:
@@ -288,6 +278,9 @@ def main():
                         attn_np,
                         model.retro_cutoff_bin,
                         step,
+                        title_prefix="frankenstein",
+                        tb_writer=tb_writer,
+                        tb_tag="val/mel_and_attn",
                     )
                     for spk_i, vi_idx in seen_spks.items():
                         if vi_idx == 0:
@@ -302,6 +295,9 @@ def main():
                             vo2["attn"][0].cpu().numpy(),
                             model.retro_cutoff_bin,
                             step,
+                            title_prefix=f"spk{spk_i}",
+                            tb_writer=tb_writer,
+                            tb_tag=f"val/mel_and_attn_spk{spk_i}",
                         )
                     if tb_writer is not None:
                         tb_writer.add_scalar("val/loss", mean_val_loss, step)
