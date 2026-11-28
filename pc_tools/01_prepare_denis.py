@@ -235,7 +235,7 @@ def main():
     parser.add_argument("--speaker-id", type=int, default=0, help="Числовой ID спикера (0..63)")
     parser.add_argument("--speaker-name", default="voice_0", help="Латинское имя спикера (например, voice_0, anna, ivan)")
     parser.add_argument("--prosody-id", type=int, default=None, help="ID стиля просодии (по умолчанию равен speaker-id)")
-    parser.add_argument("--bw-id", type=int, default=-1, help="Полоса: 1=полный 22кГц, 0=узкий <=8кГц, -1=авто по спектру")
+    parser.add_argument("--bw-id", type=int, default=1, help="Режим спектра: 1=стандартный полный (по умолчанию для всех голосов), 0=узкополосный ретро-синтез")
     parser.add_argument("--audit-only", action="store_true", help="Только отчёт без записи WAV")
     args = parser.parse_args()
     prosody_id = args.speaker_id if args.prosody_id is None else args.prosody_id
@@ -299,8 +299,7 @@ def main():
         if not args.audit_only:
             sf.write(str(wav_out_dir / out_name), cleaned, TARGET_SR, subtype="PCM_16")
 
-        auto_bw = 1 if (not rolloffs or np.median(rolloffs) >= 8500.0) else 0
-        bw_val = auto_bw if args.bw_id < 0 else args.bw_id
+        bw_val = 1 if args.bw_id < 0 else int(args.bw_id)
 
         manifest_rows.append({
             "id": f"{spk_tag}_{idx:05d}",

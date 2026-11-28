@@ -2,55 +2,193 @@
 # -*- coding: utf-8 -*-
 """
 colab_dataset_loader.py — Простой универсальный загрузчик датасетов для Colab-ноутбуков
-(в стиле Uberduck: поддерживает и готовый `dataset_pack.tar`, и обычные `.zip`/`.7z`/`.tar`
-архивы с `wavs/ + list.txt`, и папку `/content/UPLOAD_HERE`, и ссылки Google Drive / URL).
+(поддерживает готовый `dataset_pack.tar`, обычные `.zip`/`.7z`/`.tar` архивы с вырезками
+44.1/48 кГц или микрофонными записями, папку `/content/UPLOAD_HERE` и ссылки Google Drive / URL).
+Любое пользовательское аудио автоматически приводится к рабочему стандарту 22050 Гц, моно, PCM_16.
 """
 
 import csv
 import glob
 import json
+import math
 import shutil
 import subprocess
 import argparse
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+import numpy as np
+import soundfile as sf
 
 from frankenstein_engine.frontend_ru import text_to_phonemes_and_ids
 from museum_harness.infer_custom_text import maybe_auto_stress
 
-
-def _find_transcript_file(folder: Path) -> Optional[Path]:
-    cands = sorted(list(folder.rglob("*.txt")) + list(folder.rglob("*.csv")) + list(folder.rglob("*.tsv")))
-    for c in cands:
-        if c.name.startswith(("audit_", "prompts_")) or c.name == "metadata_coqui.csv":
-            continue
-        return c
-    return None
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a", ".opus")
+TARGET_SR = 22050
+MIN_DUR_SEC = 0.50
+MAX_DUR_SEC = 11.50
 
 
-def _parse_transcript_rows(txt_file: Path, base_dir: Path):
-    rows = []
-    raw_lines = txt_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    if not raw_lines:
-        return rows
-    sample = "\n".join(raw_lines[:10])
-    delim = "|" if "|" in sample else ("\t" if "\t" in sample else ",")
-    for row in csv.reader(raw_lines, delimiter=delim):
-        if len(row) < 2:
+def _discover_audio_text_pairs(folder: Path) -> List[Tuple[Path, str]]:
+    """
+    Находит пары (аудиофайл, текст) в любом из трёх форматов:
+    1) manifest.jsonl
+    2) таблица metadata.csv / list.txt (с разделителем |, TAB или ,)
+    3) попарные файлы 0001.wav (.mp3/.flac) + 0001.txt
+    """
+    # 1. Готовый manifest.jsonl
+    for mf in sorted(folder.rglob("manifest.jsonl")):
+        pairs = []
+        for line in mf.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            rel = rec.get("wav", "")
+            txt = str(rec.get("text", "")).strip()
+            if not rel or not txt:
+                continue
+            cand = mf.parent / rel
+            if not cand.exists():
+                cand = next(folder.rglob(Path(rel).name), None)
+            if cand and cand.exists():
+                pairs.append((cand, txt))
+        if pairs:
+            return pairs
+
+    # 2. Таблицы (.csv / .tsv / .txt с разделителем | или \t, либо metadata*.csv)
+    audio_index = {}
+    for ext in AUDIO_EXTS:
+        for ap in folder.rglob(f"*{ext}"):
+            audio_index.setdefault(ap.name.lower(), ap)
+            audio_index.setdefault(ap.stem.lower(), ap)
+
+    table_cands = sorted(
+        list(folder.rglob("*.csv")) + list(folder.rglob("*.tsv")) + list(folder.rglob("*.txt"))
+    )
+    for tc in table_cands:
+        if tc.name.startswith(("audit_", "prompts")) or tc.name == "metadata_coqui.csv":
             continue
-        rel = row[0].strip()
-        if rel.lower() in ("id", "audio", "file", "filename", "path"):
+        # Пропускаем одиночный 0001.txt, если рядом лежит одноимённый аудиофайл
+        if tc.suffix.lower() == ".txt" and any(tc.with_suffix(ext).exists() for ext in AUDIO_EXTS):
             continue
-        txt = row[-1].strip()
-        if not txt:
+        raw_lines = tc.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        if not raw_lines:
             continue
-        wav_name = Path(rel).name
-        if not wav_name.lower().endswith(".wav"):
-            wav_name += ".wav"
-        wav_cand = next(base_dir.rglob(wav_name), None)
-        if wav_cand and wav_cand.exists():
-            rows.append((wav_cand, txt))
-    return rows
+        sample = "\n".join(raw_lines[:15])
+        if "|" in sample:
+            delim = "|"
+        elif "\t" in sample:
+            delim = "\t"
+        elif tc.suffix.lower() == ".csv" and "," in sample:
+            delim = ","
+        else:
+            continue
+
+        pairs = []
+        for row in csv.reader(raw_lines, delimiter=delim):
+            if len(row) < 2:
+                continue
+            rel = row[0].strip()
+            if rel.lower() in ("id", "audio", "file", "filename", "path"):
+                continue
+            # В 3-колоночном формате Uberduck (wav|text|speaker_id) текст лежит во 2-й колонке,
+            # а в LJSpeech (id|raw_text|norm_text) — в последней нечисловой колонке.
+            txt = row[1].strip() if (len(row) >= 3 and row[-1].strip().isdigit()) else row[-1].strip()
+            if not txt:
+                continue
+            key_name = Path(rel).name.lower()
+            key_stem = Path(rel).stem.lower()
+            cand = audio_index.get(key_name) or audio_index.get(key_stem)
+            if cand and cand.exists():
+                pairs.append((cand, txt))
+        if pairs:
+            return pairs
+
+    # 3. Попарные файлы 0001.wav + 0001.txt
+    pairs = []
+    for ext in AUDIO_EXTS:
+        for ap in sorted(folder.rglob(f"*{ext}")):
+            txt_p = ap.with_suffix(".txt")
+            if txt_p.exists():
+                txt = txt_p.read_text(encoding="utf-8-sig", errors="replace").strip()
+                if txt:
+                    pairs.append((ap, txt))
+    return pairs
+
+
+def _convert_and_clean_to_22k_wav(src_audio: Path, dst_wav: Path) -> Optional[float]:
+    """
+    Принимает любой аудиофайл (44.1 / 48 / 24 / 16 кГц, стерео или моно, WAV/MP3/FLAC/OGG/M4A),
+    аккуратно обрезает краевую тишину, нормализует громкость и сохраняет в 22050 Гц, моно, PCM_16.
+    Возвращает итоговую длительность в секундах или None, если клип пустой / выходит за рамки длительности.
+    """
+    tmp_wav = dst_wav.with_suffix(".tmp22k.wav")
+    need_ffmpeg = src_audio.suffix.lower() != ".wav"
+    if not need_ffmpeg:
+        try:
+            info = sf.info(str(src_audio))
+            if info.samplerate != TARGET_SR or info.channels != 1:
+                need_ffmpeg = True
+        except Exception:
+            need_ffmpeg = True
+
+    read_target = src_audio
+    if need_ffmpeg:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(src_audio),
+                "-ac", "1", "-ar", str(TARGET_SR), "-c:a", "pcm_s16le",
+                "-loglevel", "error", str(tmp_wav),
+            ],
+            check=True,
+        )
+        read_target = tmp_wav
+
+    try:
+        audio, sr = sf.read(str(read_target), dtype="float32")
+    finally:
+        if tmp_wav.exists():
+            tmp_wav.unlink()
+
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if len(audio) < int(MIN_DUR_SEC * sr):
+        return None
+
+    # Мягкая подрезка пустых хвостов по краям (оставляем естественные вдохи + 100/150 мс полей)
+    audio = audio - float(np.mean(audio))
+    thr = 10.0 ** (-42.0 / 20.0)
+    active = np.where(np.abs(audio) > thr)[0]
+    if len(active) == 0:
+        return None
+    core = audio[int(active[0]) : int(active[-1]) + 1].copy()
+
+    fade_len = min(int(0.008 * sr), len(core) // 4)
+    if fade_len > 4:
+        ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+        core[:fade_len] *= ramp
+        core[-fade_len:] *= ramp[::-1]
+
+    rms = math.sqrt(float(np.mean(core ** 2)) + 1e-12)
+    core = core * (0.1 / rms)
+    peak = float(np.max(np.abs(core)))
+    if peak > 0.891:
+        core = core * (0.891 / peak)
+
+    lead = np.zeros(int(sr * 0.10), dtype=np.float32)
+    trail = np.zeros(int(sr * 0.15), dtype=np.float32)
+    cleaned = np.concatenate([lead, core, trail])
+
+    dur = len(cleaned) / float(sr)
+    if dur < MIN_DUR_SEC or dur > MAX_DUR_SEC:
+        return None
+
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst_wav), cleaned, TARGET_SR, subtype="PCM_16")
+    return dur
 
 
 def _download_or_unpack_source(src: str, work_dl: Path, target_dir: Path):
@@ -84,7 +222,6 @@ def _download_or_unpack_source(src: str, work_dl: Path, target_dir: Path):
             subprocess.run(["7z", "x", str(arc), f"-o{target_dir}", "-y"], stdout=subprocess.DEVNULL, check=True)
         else:
             shutil.unpack_archive(str(arc), str(target_dir))
-        # Если внутри архива одна корневая папка — поднимаем её содержимое вверх
         sub = [x for x in target_dir.iterdir() if x.name not in ("__MACOSX", ".ipynb_checkpoints")]
         if len(sub) == 1 and sub[0].is_dir() and not _parse_simple_check(target_dir):
             for ch in list(sub[0].iterdir()):
@@ -93,7 +230,7 @@ def _download_or_unpack_source(src: str, work_dl: Path, target_dir: Path):
 
 
 def _parse_simple_check(d: Path) -> bool:
-    return any(d.glob("*.txt")) or any(d.glob("*.csv")) or (d / "wavs").exists()
+    return any(d.glob("*.txt")) or any(d.glob("*.csv")) or any(d.glob("*.jsonl")) or (d / "wavs").exists()
 
 
 def prepare_colab_dataset(
@@ -102,17 +239,11 @@ def prepare_colab_dataset(
     unpack_tar: bool = True,
     extra_datasets: str = "",
     upload_dir: Optional[Path] = None,
-    autofix_audio: bool = False,
+    autofix_audio: bool = True,
     auto_stress: bool = True,
 ):
     ds_dir.mkdir(parents=True, exist_ok=True)
     local_root = ds_dir.parent
-
-    if unpack_tar and tar_path is not None:
-        if not tar_path.exists():
-            raise FileNotFoundError(f"Не найден {tar_path}! Отключи UNPACK_DATASET или положи архив на Google Drive.")
-        print(f"[TAR] Распаковка {tar_path}...")
-        subprocess.run(["tar", "-xf", str(tar_path), "-C", str(local_root)], check=True)
 
     sources: List[str] = []
     for item in [x.strip() for x in (extra_datasets or "").split(",") if x.strip()]:
@@ -126,6 +257,17 @@ def prepare_colab_dataset(
             if not p.name.startswith("."):
                 sources.append(str(p))
 
+    if unpack_tar and tar_path is not None:
+        if tar_path.exists():
+            print(f"[TAR] Распаковка {tar_path}...")
+            subprocess.run(["tar", "-xf", str(tar_path), "-C", str(local_root)], check=True)
+        elif sources:
+            print(f"[INFO] {tar_path.name} не найден — пропускаем и загружаем пользовательские архивы ({len(sources)} шт.)...")
+        else:
+            raise FileNotFoundError(
+                f"Не найден {tar_path} и не переданы архивы в DATASETS / UPLOAD_HERE!"
+            )
+
     if sources:
         dl_tmp = local_root / "_extra_dl"
         unp_tmp = local_root / "_extra_unpacked"
@@ -134,7 +276,16 @@ def prepare_colab_dataset(
 
         spk_file = ds_dir / "speakers.json"
         spk_map = json.loads(spk_file.read_text(encoding="utf-8")) if spk_file.exists() else {}
-        next_sid = max([int(v["speaker_id"]) for v in spk_map.values() if isinstance(v, dict) and "speaker_id" in v] or [-1]) + 1
+        existing_ids = []
+        for k, v in spk_map.items():
+            if isinstance(v, dict) and "speaker_id" in v:
+                existing_ids.append(int(v["speaker_id"]))
+            elif str(k).isdigit():
+                existing_ids.append(int(k))
+        # Если в папке нет распакованного базового датасета (пользователь учит файнтюн со своего zip),
+        # по умолчанию сажаем его первый загруженный голос сразу в слот 2 (чтобы не затереть слоты 0 и 1 претрейна),
+        # если только пользователь не учит с нуля. Но если база распакована (есть 0 и 1), next_sid тоже станет 2!
+        next_sid = (max(existing_ids) + 1) if existing_ids else 0
 
         train_p = ds_dir / "train_manifest.jsonl"
         val_p = ds_dir / "val_manifest.jsonl"
@@ -145,35 +296,37 @@ def prepare_colab_dataset(
             sub_dl = dl_tmp / f"src_{idx}"
             sub_ex = unp_tmp / f"spk_{next_sid}"
             _download_or_unpack_source(src, sub_dl, sub_ex)
-            txt_f = _find_transcript_file(sub_ex)
-            if not txt_f:
-                print(f"[SKIP] В {src} не найден файл транскрипции (.txt/.csv)")
-                continue
-
-            pairs = _parse_transcript_rows(txt_f, sub_ex)
+            pairs = _discover_audio_text_pairs(sub_ex)
             if not pairs:
-                print(f"[SKIP] В {src} не найдены пары WAV+текст")
+                print(f"[SKIP] В '{src}' не найдены пары аудио + текст (.csv / .txt / .jsonl)")
                 continue
 
             sid = next_sid
             next_sid += 1
-            raw_stem = Path(src).stem if src.startswith("/") else f"spk_{sid}"
-            spk_name = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_stem.lower()).strip("_") or f"spk_{sid}"
+            raw_stem = Path(src).stem if (src.startswith("/") or Path(src).exists()) else f"voice_{sid}"
+            spk_name = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_stem.lower()).strip("_") or f"voice_{sid}"
             if spk_name in spk_map:
                 spk_name = f"{spk_name}_{sid}"
-            spk_map[spk_name] = {"speaker_id": sid, "prosody_id": sid, "bw_id": 1}
+            spk_map[str(sid)] = {"name": spk_name, "speaker_id": sid, "prosody_id": sid, "bw_id": 1}
 
             (ds_dir / "wavs").mkdir(parents=True, exist_ok=True)
             added = 0
+            skipped = 0
+            total_sec = 0.0
             for j, (wav_src, raw_txt) in enumerate(pairs, 1):
                 dst_rel = f"wavs/{spk_name}_{j:05d}.wav"
-                shutil.copy2(wav_src, ds_dir / dst_rel)
+                dur = _convert_and_clean_to_22k_wav(wav_src, ds_dir / dst_rel)
+                if dur is None:
+                    skipped += 1
+                    continue
+                total_sec += dur
                 txt_clean = maybe_auto_stress(raw_txt) if auto_stress else raw_txt
                 ph_str, pids, lids = text_to_phonemes_and_ids(txt_clean)
                 row = {
                     "id": f"{spk_name}_{j:05d}",
                     "wav": dst_rel,
                     "text": txt_clean,
+                    "duration": round(dur, 3),
                     "phonemes": ph_str,
                     "phoneme_ids": pids,
                     "lang_ids": lids,
@@ -182,12 +335,17 @@ def prepare_colab_dataset(
                     "bw_id": 1,
                     "speaker_name": spk_name,
                 }
-                if added < 10:
+                if added < 10 and len(pairs) >= 30:
                     val_rows.append(row)
                 else:
                     train_rows.append(row)
                 added += 1
-            print(f"[OK] Добавлен спикер '{spk_name}' (id={sid}): {added} фраз")
+            if not val_rows and train_rows:
+                val_rows.append(train_rows[0])
+            print(
+                f"[OK] Голос '{spk_name}' (слот {sid}): принято {added} фраз ({total_sec / 60.0:.1f} мин, "
+                f"автоконвертация -> 22050 Гц моно), отсеяно по длительности: {skipped}"
+            )
 
         train_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in train_rows) + "\n", encoding="utf-8")
         val_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in val_rows) + "\n", encoding="utf-8")
@@ -199,15 +357,25 @@ def prepare_colab_dataset(
         shutil.rmtree(dl_tmp, ignore_errors=True)
         shutil.rmtree(unp_tmp, ignore_errors=True)
 
+    # Быстрая страховка уже лежащих WAV (пропускает чистые 22050 Гц моно PCM_16 без запуска ffmpeg!)
     if autofix_audio and (ds_dir / "wavs").exists():
-        print("[AUTOFIX] Приведение WAV к 22050 Гц, моно, PCM_16 через ffmpeg...")
+        converted = 0
         for wp in sorted((ds_dir / "wavs").glob("*.wav")):
+            try:
+                info = sf.info(str(wp))
+                if info.samplerate == TARGET_SR and info.channels == 1 and info.subtype == "PCM_16":
+                    continue
+            except Exception:
+                pass
             fixed = wp.with_suffix(".fixed.wav")
             subprocess.run(
-                ["ffmpeg", "-y", "-i", str(wp), "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", "-loglevel", "error", str(fixed)],
+                ["ffmpeg", "-y", "-i", str(wp), "-ac", "1", "-ar", str(TARGET_SR), "-c:a", "pcm_s16le", "-loglevel", "error", str(fixed)],
                 check=True,
             )
             fixed.replace(wp)
+            converted += 1
+        if converted:
+            print(f"[AUTOFIX] Автоматически приведено к 22050 Гц моно: {converted} файлов.")
 
 
 def main():
@@ -217,7 +385,7 @@ def main():
     ap.add_argument("--unpack-tar", action="store_true")
     ap.add_argument("--extra-datasets", default="")
     ap.add_argument("--upload-dir", default="/content/UPLOAD_HERE")
-    ap.add_argument("--autofix-audio", action="store_true")
+    ap.add_argument("--autofix-audio", action="store_true", default=True)
     ap.add_argument("--no-auto-stress", action="store_true")
     args = ap.parse_args()
     prepare_colab_dataset(
@@ -226,7 +394,7 @@ def main():
         unpack_tar=args.unpack_tar,
         extra_datasets=args.extra_datasets,
         upload_dir=Path(args.upload_dir) if args.upload_dir else None,
-        autofix_audio=args.autofix_audio,
+        autofix_audio=True,
         auto_stress=not args.no_auto_stress,
     )
 

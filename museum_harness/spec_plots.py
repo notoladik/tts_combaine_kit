@@ -44,12 +44,10 @@ def save_mel_attn_preview(
     prefix = f"{title_prefix} | " if title_prefix else ""
 
     axes[0].imshow(target_mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[0].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
     axes[0].set_title(f"{prefix}Оригинал (шаг {step})")
 
     axes[1].imshow(pred_mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[1].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
-    axes[1].set_title("Предсказанный мел (пунктир = 7.6 кГц)")
+    axes[1].set_title("Предсказанный мел-спектр")
 
     if attn is not None:
         axes[2].imshow(attn, origin="lower", aspect="auto", cmap="viridis")
@@ -95,11 +93,9 @@ def save_vocoder_mel_preview(
 
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.6), dpi=110)
     axes[0].imshow(real_c, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[0].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
     axes[0].set_title(f"Эталонный мел (шаг {step})")
 
     axes[1].imshow(fake_c, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-    axes[1].axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
     axes[1].set_title(f"{arch}: восстановленный мел")
 
     axes[2].imshow(diff, origin="lower", aspect="auto", cmap="inferno", vmin=0.0, vmax=2.5)

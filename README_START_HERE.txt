@@ -54,7 +54,7 @@
    или пары `0001.wav` + `0001.txt`).
 2. Открой `Colab_Frankenstein_Simple.ipynb` в Google Colab (GPU T4):
    - Шаг 1: подключи Google Drive (`MyDrive/tts_frankenstein`).
-   - Шаг 2: закинь `.zip` в `/content/UPLOAD_HERE` (или укажи в `DATASETS`) и включи `AUTOFIX_AUDIO = True`.
+   - Шаг 2: закинь `.zip` с любыми записями (`44.1 / 48 кГц`, стерео/моно) в `/content/UPLOAD_HERE` (или укажи в `DATASETS`) — аудио и ударения подготовятся автоматически.
    - Шаг 4: выбери `MODE = "Дообучить голос поверх претрейна (Finetune)"`, укажи путь или
      Google Drive ID базового `frankenstein_finalized.pt` в `BASE_PRETRAINED_CKPT`,
      оставь `TARGET_SPEAKER_ID = 2` и `FINETUNE_STEPS = 4000`.
