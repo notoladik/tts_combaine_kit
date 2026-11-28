@@ -77,6 +77,7 @@ def main():
     ds = FrankensteinDataset(manifest_p, manifest_p.parent, model.cfg)
     for r in ds.rows:
         r["speaker_id"] = args.target_speaker_id
+        r["prosody_id"] = args.target_speaker_id
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
@@ -95,14 +96,23 @@ def main():
         pass
 
     def _save():
-        tmp = out_p.with_suffix(".pt.tmp")
-        torch.save({
+        import os, shutil, tempfile
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
             "step": step,
             "config": asdict(model.cfg),
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
-        }, str(tmp))
-        tmp.replace(out_p)
+        }
+        fd, local_tmp = tempfile.mkstemp(suffix=".pt.tmp")
+        os.close(fd)
+        try:
+            torch.save(payload, local_tmp)
+            shutil.copyfile(local_tmp, str(out_p))
+            with open(out_p, "rb+") as fh:
+                os.fsync(fh.fileno())
+        finally:
+            Path(local_tmp).unlink(missing_ok=True)
 
     loader = DataLoader(ds, batch_size=min(args.batch_size, max(1, len(ds))), shuffle=True, collate_fn=collate_tts_batch)
     while step < args.steps:
