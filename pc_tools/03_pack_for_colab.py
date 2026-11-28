@@ -57,7 +57,7 @@ def normalize_nikolai_wav(audio: np.ndarray, sr: int, use_exciter: bool = False)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Упаковка 1..N голосов (или Денис + Николай) в единый dataset_pack.tar")
+    parser = argparse.ArgumentParser(description="Упаковка 1..N голосов в единый архив dataset_pack.tar для Google Colab")
     parser.add_argument("--denis", "--dmitri", dest="denis", default=None, help="Папка denis_clean с manifest.jsonl")
     parser.add_argument("--nikolai", default=None, help="Папка nikolai_raw с manifest.jsonl")
     parser.add_argument(
@@ -72,7 +72,7 @@ def main():
     if sf is None:
         raise RuntimeError("Установи зависимости: pip install soundfile scipy numpy")
     if not args.denis and not args.nikolai and not args.voice:
-        parser.error("Укажи хотя бы --denis/--nikolai или один и более --voice NAME:ID:DIR")
+        parser.error("Укажи один и более --voice NAME:ID:DIR (либо совместимые флаги --denis/--nikolai)")
 
     staging = Path(args.out_tar).with_suffix(".staging")
     (staging / "wavs").mkdir(parents=True, exist_ok=True)

@@ -93,7 +93,7 @@ def build_html(samples_root: Path, benchmark_path: Path, out_html: Path):
   img {{ width:220px; border-radius:4px; display:block; }}
   .hint {{ color:#8be9fd; font-size:13px; margin-bottom:12px; }}
 </style></head><body>
-<h2>Сравнение движков TTS и вокодеров (пунктир на спектре = 7.2 кГц потолок Digalo)</h2>
+<h2>Сравнение движков TTS и вокодеров (пунктир на спектре = 7.6 кГц граница узкополосного спектра)</h2>
 <div class="hint">Систем найдено: {len(systems)} | Эталонных фраз: {len(phrases)}</div>
 <table><thead><tr><th>Фраза</th>{headers}</tr></thead>
 <tbody>{''.join(rows_html)}</tbody></table>

@@ -62,10 +62,10 @@ def synth_frankenstein_variants(
     _, pids, lids = text_to_phonemes_and_ids(text_stressed)
 
     presets: List[Tuple[str, int, int, float, int, int]] = [
-        ("frankenstein_denis", 0, 0, 0.0, 0, 1),
-        ("frankenstein_nikolai_retro", 1, 1, 0.0, 1, 0),
-        ("frankenstein_nikolai_wide", 1, 1, 0.0, 0, 1),
-        ("frankenstein_cyborg_50_50", 0, 1, 0.5, 0, 1),
+        ("frankenstein_spk0_studio", 0, 0, 0.0, 0, 1),
+        ("frankenstein_spk1_retro", 1, 1, 0.0, 1, 0),
+        ("frankenstein_spk1_wide", 1, 1, 0.0, 0, 1),
+        ("frankenstein_mix_50_50", 0, 1, 0.5, 0, 1),
         ("frankenstein_hyper_retro_125", 0, 1, 1.25, 0, 1),
     ]
     if active_speakers:
@@ -119,7 +119,7 @@ def synth_frankenstein_variants(
                     morph_alpha=alpha,
                     noise_scale=0.45,
                 )["mel"][0].cpu().numpy()
-                if name == "frankenstein_denis" and saved_mel is None:
+                if name == "frankenstein_spk0_studio" and saved_mel is None:
                     saved_mel = mel
                 wav = voc.decode(mel)
                 out_wav = out_dir / f"{name}.wav"
@@ -142,7 +142,7 @@ def synth_frankenstein_variants(
                 "scales": np.asarray([1.0, 1.0, 0.0, 0.45], dtype=np.float32),
             }
             mel = sess.run(["log_mel"], inputs)[0][0]
-            if name == "frankenstein_denis" and saved_mel is None:
+            if name == "frankenstein_spk0_studio" and saved_mel is None:
                 saved_mel = mel
             wav = voc.decode(mel)
             out_wav = out_dir / f"{name}.wav"
@@ -184,7 +184,7 @@ def synth_museum_engines(
             m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
             model = build_acoustic_model(arch, m_cfg).to(dev).eval()
             model.load_state_dict(ck["model"])
-            for spk_id, spk_tag, bw_id in [(0, "denis", 1), (1, "nikolai_retro", 0)]:
+            for spk_id, spk_tag, bw_id in [(0, "spk0_studio", 1), (1, "spk1_retro", 0)]:
                 mel = model.infer(p_t, speaker_id=spk_id, bw_id=bw_id)["mel"][0].cpu().numpy()
                 wav = vocoder_bridge.decode(mel)
                 out_wav = out_dir / f"museum_{arch}_{spk_tag}.wav"
@@ -248,7 +248,7 @@ def synth_coqui_museum(
     phoneme_text: str,
     museum_runs_dir: Path,
     out_dir: Path,
-    speaker_name: str = "nikolai",
+    speaker_name: str = "auto",
 ) -> List[Tuple[str, Path]]:
     """Ищет обученные чекпоинты Coqui в museum_runs/* и прогоняет через единый текст."""
     results: List[Tuple[str, Path]] = []
@@ -282,8 +282,13 @@ def synth_coqui_museum(
                 tts_config_path=str(cfg_json),
                 use_cuda=torch.cuda.is_available(),
             )
-            wav = np.asarray(syn.tts(phoneme_text, speaker_name=speaker_name), dtype=np.float32)
-            out_wav = out_dir / f"coqui_{run_dir.name}_{speaker_name}.wav"
+            spk_arg = None if speaker_name in ("", "auto") else speaker_name
+            sm = getattr(getattr(syn, "tts_model", None), "speaker_manager", None)
+            avail = list(getattr(sm, "name_to_id", {}).keys()) if sm else []
+            if avail and (spk_arg is None or spk_arg not in avail):
+                spk_arg = avail[0]
+            wav = np.asarray(syn.tts(phoneme_text, speaker_name=spk_arg), dtype=np.float32)
+            out_wav = out_dir / f"coqui_{run_dir.name}_{spk_arg or 'single'}.wav"
             sf.write(str(out_wav), wav, syn.output_sample_rate, subtype="PCM_16")
             results.append((f"coqui_{run_dir.name}", out_wav))
         except Exception as exc:
@@ -434,7 +439,7 @@ def main():
     ap.add_argument("--speaker-weighting", default="", help="Взвешивание спикеров: '0:0.5 1:0.5' или '1:1.25 0:-0.25'")
     ap.add_argument("--speakers-json", default="", help="Путь к speakers.json из dataset_pack.tar для прогона всех спикеров")
     ap.add_argument("--museum-runs", default=None, help="Папка с чекпоинтами Coqui и музея museum_runs")
-    ap.add_argument("--coqui-speaker", default="nikolai", help="Имя спикера для чекпоинтов Coqui (denis/nikolai)")
+    ap.add_argument("--coqui-speaker", default="auto", help="Имя спикера для чекпоинтов Coqui (auto = первый доступный)")
     ap.add_argument("--vocoder-mode", default="auto", choices=["auto", "bigvgan_pt", "vocos_pt", "waveglow_pt", "world", "griffin_lim", "onnx", "hifigan_pt"])
     ap.add_argument("--vocoder-onnx", nargs="*", default=[], help="Один или несколько .onnx вокодеров (HiFi-GAN/Vocos)")
     ap.add_argument("--bigvgan-repo", default="nvidia/bigvgan_v2_22khz_80band_256x", help="HuggingFace ID или путь BigVGAN v2")

@@ -40,11 +40,13 @@ def export_classic_filelists(dataset_root: Path, out_dir: Path):
         lines_multi = [f"{dataset_root / r['wav']}|{r['speaker_id']}|{r['phonemes']}" for r in rows]
         (out_dir / f"{split_name}_multispeaker_ipa.txt").write_text("\n".join(lines_multi) + "\n", encoding="utf-8")
 
-        # Однодикторные срезы (если старый Tacotron 2 хочется столкнуть отдельно на Денисе или Николае)
-        for spk_id, spk_tag in [(0, "denis"), (1, "nikolai")]:
+        # Однодикторные срезы по слотам (spk0 / spk1 + совместимые алиасы)
+        for spk_id, tags in [(0, ("spk0", "denis")), (1, ("spk1", "nikolai"))]:
             lines_single = [f"{dataset_root / r['wav']}|{r['phonemes']}" for r in rows if r["speaker_id"] == spk_id]
             if lines_single:
-                (out_dir / f"{split_name}_single_{spk_tag}.txt").write_text("\n".join(lines_single) + "\n", encoding="utf-8")
+                txt_blob = "\n".join(lines_single) + "\n"
+                for spk_tag in tags:
+                    (out_dir / f"{split_name}_single_{spk_tag}.txt").write_text(txt_blob, encoding="utf-8")
 
     cfg = FrankensteinConfig()
     vits_glow_cfg = {

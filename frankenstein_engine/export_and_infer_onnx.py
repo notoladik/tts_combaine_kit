@@ -4,7 +4,7 @@
 export_and_infer_onnx.py — Экспорт «Франкенштейна» в лёгкий ONNX (opset 17) и офлайн-синтез на CPU!
 
 Позволяет на обычном 4-ядерном процессоре без GPU:
-- выбирать любой голос (0=Денис, 1=Николай, 2..63=файнтюны);
+- выбирать любой голос (0=базовый живой, 1=базовый ретро, 2..63=файнтюны);
 - смешивать голоса ползунком `morph_alpha` (включая гипер-ретро 1.25!);
 - независимо переключать живую просодию (`prosody_id=0`) и узкий/широкий спектр (`bw_id=0/1`);
 - пакетно озвучить все 50 тестовых фраз из `benchmark_ru_50.txt` для HTML-таблицы сравнения!
@@ -182,7 +182,7 @@ def main():
     p_say.add_argument("--text", default=None, help="Одна фраза для синтеза")
     p_say.add_argument("--benchmark", default=None, help="Путь к benchmark_ru_50.txt для пакетной озвучки")
     p_say.add_argument("--out", required=True, help="Выходной .wav файл или папка для benchmark")
-    p_say.add_argument("--speaker", type=int, default=1, help="0=Денис, 1=Николай, 2..63=файнтюн")
+    p_say.add_argument("--speaker", type=int, default=0, help="0=слот 0 (живой), 1=слот 1 (ретро), 2..63=файнтюн")
     p_say.add_argument("--morph-to", type=int, default=None, help="Второй голос для смешивания")
     p_say.add_argument("--morph-alpha", type=float, default=0.0, help="Доля второго голоса (можно 1.25!)")
     p_say.add_argument("--prosody", type=int, default=0, help="0=живая интонация человека, 1=линейка ретро-TTS")

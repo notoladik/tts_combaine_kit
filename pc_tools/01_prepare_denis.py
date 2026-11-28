@@ -229,11 +229,11 @@ def detect_internal_pauses(audio: np.ndarray, sr: int, thr_db: float = -45.0):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Ревизия и очистка любого русского TTS-датасета (по умолчанию Денис)")
+    parser = argparse.ArgumentParser(description="Ревизия и очистка голосового датасета (22050 Гц, моно, ударения)")
     parser.add_argument("--input", required=True, help="Путь к исходной папке датасета")
     parser.add_argument("--output", required=True, help="Куда сложить очищенный датасет")
     parser.add_argument("--speaker-id", type=int, default=0, help="Числовой ID спикера (0..63)")
-    parser.add_argument("--speaker-name", default="denis", help="Латинское имя спикера (например, denis, anna, ivan)")
+    parser.add_argument("--speaker-name", default="voice_0", help="Латинское имя спикера (например, voice_0, anna, ivan)")
     parser.add_argument("--prosody-id", type=int, default=None, help="ID стиля просодии (по умолчанию равен speaker-id)")
     parser.add_argument("--bw-id", type=int, default=-1, help="Полоса: 1=полный 22кГц, 0=узкий <=8кГц, -1=авто по спектру")
     parser.add_argument("--audit-only", action="store_true", help="Только отчёт без записи WAV")
@@ -321,12 +321,13 @@ def main():
         with open(out_dir / "manifest.jsonl", "w", encoding="utf-8") as f:
             for r in manifest_rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        with open(out_dir / "prompts_from_denis.txt", "w", encoding="utf-8") as f:
-            f.write("\n".join(prompts_for_nikolai) + "\n")
+        prompts_txt = "\n".join(prompts_for_nikolai) + "\n"
+        (out_dir / "prompts.txt").write_text(prompts_txt, encoding="utf-8")
+        (out_dir / "prompts_from_denis.txt").write_text(prompts_txt, encoding="utf-8")
 
     report = "\n".join([
         "=" * 64,
-        "ОТЧЁТ РЕВИЗИИ И ПОДГОТОВКИ ДАТАСЕТА ДЕНИСА",
+        "ОТЧЁТ РЕВИЗИИ И ПОДГОТОВКИ ГОЛОСОВОГО ДАТАСЕТА",
         "=" * 64,
         f"Всего исходных пар       : {len(entries)}",
         f"Принято чистых клипов    : {len(manifest_rows)}",

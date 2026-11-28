@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tts-combaine-frankenstein"
 version = "1.1.0"
-description = "Retro Neural TTS Museum Harness & Multispeaker Frankenstein Engine (Denis + SAPI5 Digalo Nikolai)"
+description = "Retro Neural TTS Museum Harness & Multispeaker Frankenstein Engine (64-Speaker Russian Pretrain & Finetune)"
 readme = "README_START_HERE.txt"
 requires-python = ">=3.9"
 dependencies = [

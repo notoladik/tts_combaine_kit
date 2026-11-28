@@ -1,126 +1,98 @@
 ================================================================================
 КОМПЛЕКТ ДВИЖКОВ: «МУЗЕЙ СТАРЫХ TTS» + МУЛЬТИСПИКЕРНЫЙ «ФРАНКЕНШТЕЙН»
-Полная пошаговая инструкция: для тебя и для тех, кто захочет обучить свою модель!
+Краткая карта проекта и быстрый старт (подробный гайд — в GUIDE_FOR_DUMMIES.md)
 ================================================================================
 
 ДЕРЕВО ФАЙЛОВ ПРОЕКТА:
-├── README_START_HERE.txt                  — эта инструкция
-├── GUIDE_FOR_DUMMIES.md                   — подробный гайд для новичков: сбор датасета, Colab и CPU-запуск
-├── AGENTS.md                              — правила проекта для Antigravity / AI-агентов
-├── benchmark_ru_50.txt                    — 50 эталонных фраз для честного теста
-├── Colab_Frankenstein_Simple.ipynb        — ПРОСТОЙ блокнот (только Франкенштейн: претрейн + файнтюн)
-├── Colab_Vocoders_Lab.ipynb               — ОТДЕЛЬНЫЙ блокнот для обучения и сравнения вокодеров
-├── Colab_Combaine_and_Frankenstein.ipynb  — полный стенд акустик и E2E музея (Coqui, Piper, Matcha, legacy)
-├── Colab_Inference.ipynb                  — ОТДЕЛЬНЫЙ блокнот инференса (озвучка, морфинг и спектрограммы)
+├── GUIDE_FOR_DUMMIES.md                   — подробный гайд: от .zip в Colab до CPU-запуска
+├── README_START_HERE.txt                  — краткая шпаргалка по файлам и командам
+├── AGENTS.md                              — техническая спецификация для AI-агентов / IDE
+├── benchmark_ru_50.txt                    — 50 эталонных фраз для честного слепого теста
+├── Colab_Frankenstein_Simple.ipynb        — ПРОСТОЙ блокнот (претрейн + быстрый файнтюн своего голоса)
+├── Colab_Inference.ipynb                  — ЧИСТЫЙ ИНФЕРЕНС в облаке без скачивания датасетов
+├── Colab_Vocoders_Lab.ipynb               — ЛАБОРАТОРИЯ ВОКОДЕРОВ (Vocos, iSTFTNet, WaveGlow, HiFi-GAN)
+├── Colab_Combaine_and_Frankenstein.ipynb  — МУЗЕЙНЫЙ СТЕНД всех акустических и E2E движков
 │
-├── pc_tools/                              — УТИЛИТЫ ПОДГОТОВКИ ДАННЫХ (на ПК)
-│   ├── 01_prepare_denis.py                — чистка, возврат «ё», ударения, 22050 Гц (подходит для ЛЮБОГО голоса!)
-│   ├── 02_dump_sapi5_nikolai.py           — выгрузка голоса из SAPI5 Windows с докачкой при сбоях света
-│   ├── 03_pack_for_colab.py               — сборка единого dataset_pack.tar из 1..N голосов
-│   └── phonetic_drill_ru.txt              — фонетический тренажёр со сложными стыками согласных
+├── pc_tools/                              — ЛЁГКИЕ УТИЛИТЫ ДЛЯ ПК (Windows / Linux CPU)
+│   ├── 01_prepare_voice.py                — ревизия, обрезка тишины, 22050 Гц и автоударения silero-stress
+│   ├── 02_dump_sapi5_voice.py             — пакетная выгрузка системных голосов Windows SAPI5 (с докачкой)
+│   ├── 03_pack_for_colab.py               — сборка 1..N голосов в единый архив dataset_pack.tar
+│   └── phonetic_drill_ru.txt              — фонетический тренажёр редких буквосочетаний русского языка
 │
-├── museum_engines/                        — ЧИСТЫЕ PYTORCH 2.x МОДЕЛИ И ВОКОДЕРЫ (без Coqui/TF1)
-│   ├── dc_tts.py / tacotron2.py / forward_tacotron.py — музейная акустика с маской >7.6 кГц
-│   ├── vocos_22k.py / gan_vocoders.py     — Vocos (iSTFT->ONNX), HiFi-GAN v1/v2, MelGAN, ParallelWaveGAN
-│   └── train_acoustic.py / train_vocoders.py — общие тренеры с best_val.pt и экспортом в ONNX
+├── museum_engines/                        — ЧИСТЫЕ PYTORCH 2.x РЕАЛИЗАЦИИ МУЗЕЙНЫХ АРХИТЕКТУР
+│   ├── dc_tts.py / tacotron2.py / forward_tacotron.py
+│   ├── vocos_22k.py / gan_vocoders.py     — Vocos, HiFi-GAN v1/v2, iSTFTNet, MelGAN, PWG, WaveGlow-lite
+│   └── train_acoustic.py / train_vocoders.py
 │
-├── museum_harness/                        — СТЕНД ДВИЖКОВ И ПАТЧЕР
-│   ├── train_engine.py                    — единый запуск обучения выбранного движка/вокодера
-│   ├── infer_custom_text.py               — озвучка своего текста всеми движками + CLI для CPU
-│   ├── autopatch_legacy_repos.py          — авто-патч старых репо 2017–2022 под PyTorch 2.x
-│   ├── coqui_museum_runner.py             — генератор конфигов Tacotron2/Glow-TTS/FastPitch/OverFlow/VITS
-│   ├── standalone_runners.py              — списки и конфиги для Piper, Matcha-TTS, ParallelWaveGAN и legacy
-│   └── render_blind_matrix_html.py        — HTML-стенд с плеерами и спектрограммами
+├── museum_harness/                        — ЕДИНАЯ ОБВЯЗКА ОБУЧЕНИЯ И СРАВНЕНИЯ
+│   ├── colab_dataset_loader.py            — всеядный загрузчик (.tar, .zip, UPLOAD_HERE + автофикс аудио)
+│   ├── train_engine.py                    — единый диспетчер запуска всех движков и файнтюнов
+│   ├── infer_custom_text.py               — озвучка своего текста всеми моделями + интерактивный CLI
+│   ├── coqui_museum_runner.py / standalone_runners.py / autopatch_legacy_repos.py
+│   └── render_blind_matrix_html.py / spec_plots.py
 │
 └── frankenstein_engine/                   — ЯДРО МУЛЬТИСПИКЕРНОГО «ФРАНКЕНШТЕЙНА»
     ├── config.py                          — 64 слота голосов, маска 7.6 кГц, словарь 140 токенов
-    ├── frontend_ru.py                     — ударения, фонемы, маркер вопроса <Q>, латиница с русским акцентом
-    ├── mel_and_mask.py                    — канонический 80-мел + маска верхних частот для ретро-TTS
-    ├── mas_aligner.py                     — монотонный элайнер MAS без сборки Cython и MFA
-    ├── modules.py / model.py              — Transformer + FastPitch Variance + PostNet + Flow + N-спикерный морфинг
-    ├── dataset.py / train.py              — кэш на SSD, баланс батчей, best_val.pt, lr_decay, TensorBoard
-    ├── vocoder_bridge.py                  — мост вокодеров (BigVGAN v2, WORLD, Vocos, HiFi-GAN, ONNX, Griffin-Lim)
+    ├── frontend_ru.py                     — ударения, фонемы, маркер вопроса <Q>, латиница с акцентом
+    ├── mel_and_mask.py / mas_aligner.py   — канонический 80-мел Slaney и выравнивание MAS без MFA/Cython
+    ├── modules.py / model.py              — Transformer + FastPitch Variance + PostNet + Flow + морфинг
+    ├── dataset.py / train.py              — кэш на SSD, баланс батчей, best_val.pt, TensorBoard
+    ├── vocoder_bridge.py                  — мост вокодеров (BigVGAN v2, Vocos, WaveGlow, WORLD, ONNX, GL)
     ├── finetune_new_voice.py              — быстрый файнтюн нового голоса в слот 2..63 за 15–30 минут
-    └── export_and_infer_onnx.py           — finalize (.pt без оптимизатора), экспорт в ONNX и синтез на CPU
+    └── export_and_infer_onnx.py           — сжатие претрейна (.pt), экспорт в ONNX и синтез на CPU
 
 
 ================================================================================
-ВАЖНО ПОНИМАТЬ ПРО СТОРОННИЕ ДВИЖКИ:
+ВАРИАНТ 1: БЫСТРЫЙ ФАЙНТЮН СВОЕГО ГОЛОСА ПОВЕРХ ГОТОВОГО ПРЕТРЕЙНА (РАННИЙ ДОСТУП)
 ================================================================================
-- Каждый движок учит СВОЮ ОТДЕЛЬНУЮ МОДЕЛЬ в своей папке на Google Drive:
-  * `frankenstein` -> `<DRIVE_DIR>/checkpoints/latest.pt` и `best_val.pt`
-  * `museum:*` / `vocoder:*` / `coqui:*` / `legacy:*` / `piper` / `matcha_tts` -> `<DRIVE_DIR>/museum_runs/<движок>/`
-  * Обученные вокодеры автоматически выгружают `.onnx` в `<DRIVE_DIR>/vocoders/`!
-- Общий у них только датасет (`dataset_pack.tar`) и единый стандарт звука
-  (22050 Гц, 80 мел-каналов, hop 256). Поэтому вокодеры совместимы между собой!
+В базовом претрейне (`frankenstein_finalized.pt`) уже обучена русская фонетика:
+  * Слот 0 — базовый живой студийный голос (22.05 кГц);
+  * Слот 1 — базовый ретро-синтезатор (16 кГц, эталонная дикция);
+  * Слоты 2..63 — свободные слоты под пользовательские голоса.
+
+1. Собери 15–30 минут чистых записей своего голоса в `.zip` (`wavs/` + `metadata.csv`
+   или пары `0001.wav` + `0001.txt`).
+2. Открой `Colab_Frankenstein_Simple.ipynb` в Google Colab (GPU T4):
+   - Шаг 1: подключи Google Drive (`MyDrive/tts_frankenstein`).
+   - Шаг 2: закинь `.zip` в `/content/UPLOAD_HERE` (или укажи в `DATASETS`) и включи `AUTOFIX_AUDIO = True`.
+   - Шаг 4: выбери `MODE = "Дообучить голос поверх претрейна (Finetune)"`, укажи путь или
+     Google Drive ID базового `frankenstein_finalized.pt` в `BASE_PRETRAINED_CKPT`,
+     оставь `TARGET_SPEAKER_ID = 2` и `FINETUNE_STEPS = 4000`.
+   - Шаг 5: выбери пресет `Слот 2: Дообученный голос (файнтюн)` и вокодер `BigVGAN v2`.
 
 
 ================================================================================
-СЦЕНАРИЙ А: ЗАПУСК НА ТЕКУЩЕЙ ПАРЕ «ДЕНИС + НИКОЛАЙ» (ИЛИ СМЕНА ДВИЖКА)
+ВАРИАНТ 2: СБОРКА ДАТАСЕТА НА ПК И ОБУЧЕНИЕ СВОЕЙ БАЗЫ / ДВИЖКОВ МУЗЕЯ
 ================================================================================
-1. На ПК подготовь зависимости:
+1. На ПК установи лёгкие зависимости:
    pip install -r requirements-pc.txt
+   pip install silero-stress
 
-2. (Если делаешь заново) почисти живой голос, выгрузи SAPI5 и собери tar:
-   python pc_tools/01_prepare_denis.py --input D:\путь_к_голосу --output denis_clean
-   python pc_tools/02_dump_sapi5_nikolai.py --texts denis_clean\prompts_from_denis.txt ^
-       pc_tools\phonetic_drill_ru.txt --output nikolai_raw --voice "ELAN TTS Russian (Nicolai 16Khz)"
-   python pc_tools/03_pack_for_colab.py --denis denis_clean --nikolai nikolai_raw --out-tar dataset_pack.tar
+2. Очисти и нормализуй свои голосовые папки (приводит к 22050 Гц моно и ставит ударения `+`):
+   python pc_tools/01_prepare_voice.py --input D:\my_voice_0 --output voice0_clean --speaker-id 0 --speaker-name voice_0
+   python pc_tools/01_prepare_voice.py --input D:\my_voice_1 --output voice1_clean --speaker-id 1 --speaker-name voice_1
 
-3. Закинь на Google Диск в папку `MyDrive/tts_frankenstein`:
-   - `dataset_pack.tar`
-   - `Colab_Combaine_and_Frankenstein.ipynb`
-   - `tts_combaine_kit.zip` (если репозиторий GitHub приватный и не хочется вводить PAT-токен)
+   (Опционально — выгрузка системного голоса Windows SAPI5 в опорный корпус):
+   python pc_tools/02_dump_sapi5_voice.py --list-voices
+   python pc_tools/02_dump_sapi5_voice.py --voice "ИМЯ_ГОЛОСА" --texts voice0_clean\prompts.txt pc_tools\phonetic_drill_ru.txt --output sapi_raw
 
-4. Открой `Colab_Combaine_and_Frankenstein.ipynb` в Google Colab (GPU T4):
-   - Шаг 1 (`Setup & Dependencies`): жми Play. (Если тянешь прямо с GitHub, переключи `CODE_SOURCE` на `GitHub` и выбери ветку `patches` или `main`).
-   - Шаг 2 (`Load Dataset, Autofix & Inspect Spectrum`): жми Play — распакует `dataset_pack.tar`, при желании докинет `EXTRA_DATASETS`, проверит вокодеры и нарисует спектры.
-   - Шаг 3 (`Launch TensorBoard`): запускает TensorBoard (графики, матрицы внимания и звук) в отдельной ячейке.
-   - Шаг 4 (`Select Engine / Vocoder & Begin Training!`): выбери `[Акустика]`, `[E2E Текст->Звук]` или `[Вокодер]` и жми Play.
-   - Шаг 5 (`Morphing Lab, Vocoder Picker & Mel/Attention Plot`): озвучка своего текста с выбором вокодера (`BigVGAN v2`, `WORLD`, `Vocos`, `HiFi-GAN`, `ONNX`, `Griffin-Lim`), смешиванием `0:0.5 1:0.5` и графиками `Mel + Attention`.
-   - Шаг 6 (`Bonus: All Speakers / Engines / Vocoders + Download ZIP`): пакетный прогон всех голосов/движков/вокодеров и скачивание `allsynth.zip`.
-   - Шаг 7 (`Finalize`): сжатие в `frankenstein_finalized.pt`, экспорт `frankenstein_acoustic.onnx` и сборка `museum_matrix.html`.
+3. Собери единый `dataset_pack.tar` для быстрой загрузки в Google Colab:
+   python pc_tools/03_pack_for_colab.py --voice voice_0:0:voice0_clean --voice voice_1:1:voice1_clean --out-tar dataset_pack.tar
+
+   (Старые алиасы `01_prepare_denis.py`, `02_dump_sapi5_nikolai.py` и флаги `--denis` / `--nikolai`
+   также полностью сохранены для обратной совместимости.)
+
+4. Положи `dataset_pack.tar` в `MyDrive/tts_frankenstein` и открой `Colab_Combaine_and_Frankenstein.ipynb`
+   (для сравнения архитектур музея) или `Colab_Vocoders_Lab.ipynb` (для обучения вокодеров).
 
 
 ================================================================================
-СЦЕНАРИЙ Б: КАК ДРУГОМУ ЧЕЛОВЕКУ ОБУЧИТЬ СВОИ СОБСТВЕННЫЕ ГОЛОСА
-================================================================================
-Датасет на входе может быть в одном из трёх форматов:
-  - `metadata.csv` (LJSpeech/Piper: `имя_файла|текст` или `файл|сырой|нормализованный`)
-  - `manifest.jsonl` (построчный JSON с полями `wav`/`audio` и `text`)
-  - Пары `0001.wav` + `0001.txt` в одной папке
-
-1. Подготовь каждый свой голос скриптом `01_prepare_denis.py`:
-   # Первый голос (ID 0, полный спектр 22 кГц или автоопределение -1):
-   python pc_tools/01_prepare_denis.py --input D:\my_voice_1 --output voice1_clean --speaker-id 0 --speaker-name anna
-
-   # (Опционально) второй голос (ID 1):
-   python pc_tools/01_prepare_denis.py --input D:\my_voice_2 --output voice2_clean --speaker-id 1 --speaker-name ivan
-
-   (Если голос взят из старого узкополосного синтезатора <= 16 кГц — скрипт сам определит срез по спектру или добавь `--bw-id 0`).
-
-2. Собери свой `dataset_pack.tar` универсальным флагом `--voice`:
-   python pc_tools/03_pack_for_colab.py ^
-       --voice anna:0:voice1_clean ^
-       --voice ivan:1:voice2_clean ^
-       --out-tar dataset_pack.tar
-
-   (Если голос пока всего один — передай один `--voice anna:0:voice1_clean`, а в Colab на шаге 4 поставь `WARMUP_STEPS = 0`).
-
-3. Закинь свой `dataset_pack.tar` в `MyDrive/tts_frankenstein` (или в другую папку, указав её в `DRIVE_DIR` на шаге 1) и запускай обучение любого движка!
-
-4. Быстрый файнтюн нового голоса поверх уже готовой базы `latest.pt`:
-   - Положи подготовленный `manifest.jsonl` нового голоса на Google Drive или на `/content/`.
-   - В шаге 4 выбери `ENGINE = "frankenstein_finetune"`, задай `TARGET_SPEAKER_ID = 2` (или 3..63) и `FINETUNE_MANIFEST` — обучение займёт 15–30 минут.
-
-
-================================================================================
-ЗАПУСК ГОТОВОЙ МОДЕЛИ НА ДОМАШНЕМ ПК (БЕЗ ВИДЕОКАРТЫ, CPU):
+ВАРИАНТ 3: ЛОКАЛЬНЫЙ ЗАПУСК НА ДОМАШНЕМ ПРОЦЕССОРЕ (CPU БЕЗ ВИДЕОКАРТЫ)
 ================================================================================
   python -m frankenstein_engine.export_and_infer_onnx say ^
       --onnx frankenstein_acoustic.onnx ^
-      --text "Прив+ет! Это локальный тест на процессоре." ^
-      --speaker 0 --prosody 0 --bw 1 --out local_test_out
+      --text "Прив+ет! Это локальный тест синтеза речи на процессоре." ^
+      --speaker 0 --out local_test_out.wav
 
-  Или интерактивный пульт для разных движков:
-  python -m museum_harness.infer_custom_text --interactive --frankenstein-ckpt checkpoints\latest.pt
+  Интерактивный консольный пульт:
+  python -m museum_harness.infer_custom_text --interactive --frankenstein-ckpt checkpoints\best_val.pt

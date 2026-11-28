@@ -214,7 +214,8 @@ def run_legacy(repo_key: str, args):
     local_cfg = run_out / "canonical_config.json"
     local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    spk_tag = args.legacy_speaker if args.legacy_speaker in ("denis", "nikolai") else "denis"
+    spk_map = {"0": "spk0", "1": "spk1", "spk0": "spk0", "spk1": "spk1", "denis": "spk0", "nikolai": "spk1"}
+    spk_tag = spk_map.get(str(args.legacy_speaker).strip(), "spk0")
     if repo_key == "vits_orig":
         _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
     elif repo_key == "glow_tts":

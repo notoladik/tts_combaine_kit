@@ -100,7 +100,7 @@ def compute_lr_for_step(base_lr: float, step: int, max_steps: int, use_decay: bo
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Обучение мультиспикерного Франкенштейна (Денис + Николай)")
+    ap = argparse.ArgumentParser(description="Обучение мультиспикерной модели Франкенштейн (64 слота голосов)")
     ap.add_argument("--data-root", required=True, help="Папка распакованного датасета на SSD (/content/local_data/dataset)")
     ap.add_argument("--ckpt-dir", required=True, help="Папка чекпоинтов на Google Drive")
     ap.add_argument("--batch-size", type=int, default=24)
@@ -117,7 +117,7 @@ def main():
     ap.add_argument("--nikolai-warmup-steps", "--warmup-steps", dest="nikolai_warmup_steps", type=int, default=2000,
                     help="Первые N шагов греть внимание на одном ровном спикере (0 = сразу 50/50)")
     ap.add_argument("--warmup-speaker-id", type=int, default=1,
-                    help="ID спикера для прогрева MAS (по умолчанию 1 = Николай, если есть в датасете)")
+                    help="ID спикера для прогрева MAS (по умолчанию 1 = ровный синтетический слот, если есть в датасете)")
     ap.add_argument("--flow-start-step", type=int, default=3000,
                     help="На каком шаге включать Residual Flow поверх устоявшегося PostNet")
     ap.add_argument("--save-every", type=int, default=1000)
