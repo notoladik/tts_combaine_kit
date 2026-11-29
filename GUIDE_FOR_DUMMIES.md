@@ -78,11 +78,11 @@
    - **Шаг 4 (`4. Train Base Pretrain or Finetune Voice`)**:
      - Выбери `MODE = "Дообучить голос поверх претрейна (Finetune)"`,
      - В `BASE_PRETRAINED_CKPT` укажи `/content/drive/MyDrive/tts_frankenstein/frankenstein_finalized.pt` (или Google Drive ID претрейна; если претрейн уже лежит как `checkpoints/best_val.pt`, оставь поле пустым),
-     - Проверь `TARGET_SPEAKER_ID = 2` (слот под твой новый голос), `INIT_FROM_SPEAKER_ID = 0` (`0` — от живого базового голоса, `1` — от ретро-синтезатора) и `FINETUNE_STEPS = 4000`.
-     - Нажми **Play**. Через ~15–25 минут чекпоинт `checkpoints/finetune_spk_2.pt` будет готов!
+     - Проверь `TARGET_SPEAKER_ID = 5` (первый свободный слот под твой новый голос поверх 5 базовых слотов `0..4`), `INIT_FROM_SPEAKER_ID = 0` (`0` — от мужского живого голоса, `3` — от женского живого голоса, `1/2/4` — от эталонных синтезаторов) и `FINETUNE_STEPS = 4000`.
+     - Нажми **Play**. Через ~15–25 минут чекпоинт `checkpoints/finetune_spk_5.pt` будет готов!
    - **Шаг 5 (`5. Test & Listen`)**:
-     - В `MODEL_SOURCE` выбери свой чекпоинт (`finetune_spk_2.pt` или укажи путь),
-     - В `VOICE_PRESET` выбери **`Слот 2: Дообученный голос (файнтюн)`**, впиши текст в `CUSTOM_TEXT` и слушай результат через **`BigVGAN v2`**!
+     - В `MODEL_SOURCE` выбери свой чекпоинт (`finetune_spk_5.pt` или укажи путь),
+     - В `VOICE_PRESET` выбери **`Слот 5: Дообученный голос (файнтюн)`**, впиши текст в `CUSTOM_TEXT` и слушай результат через **`BigVGAN v2`**!
    - **Шаг 6 (`6. Save Reusable Pretrained Base`)**: при желании сожми чекпоинт без оптимизатора (`~78 МБ`) или включи `EXPORT_ONNX = True` для выгрузки `frankenstein_acoustic.onnx` под домашний процессор.
 
 ---

@@ -9,6 +9,13 @@
 *.npz
 denis_clean/
 nikolai_raw/
+irina_piper/
+natasha_live_clean/
+olga_sapi5/
+tools_cache/
+tts_combaine_kit.zip
+pc_tools/04_bg_female_and_irina.py
+pc_tools/05_dump_sapi5_olga.py
 *.staging/
 local_data/
 eval_outputs/
