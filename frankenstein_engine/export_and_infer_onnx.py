@@ -149,11 +149,17 @@ def synthesize_with_onnx(onnx_acoustic: str, text: str, vocoder: ModularVocoderB
 
 
 def finalize_checkpoint(ckpt_path: str, out_path: str):
-    """Сохраняет облегчённый .pt без optimizer/scaler (как Finalize в Uberduck-пайплайне)."""
+    """Сохраняет облегчённый .pt без optimizer/scaler, бережно сохраняя имена и слоты спикеров."""
     import torch
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     slim = {
         "step": ckpt.get("step", 0),
+        "engine": ckpt.get("engine", "frankenstein"),
+        "model_name": ckpt.get("model_name", ""),
+        "finetune_voice_name": ckpt.get("finetune_voice_name", ""),
+        "finetune_speaker_id": ckpt.get("finetune_speaker_id"),
+        "donor_speaker_id": ckpt.get("donor_speaker_id"),
+        "active_speakers": ckpt.get("active_speakers", []),
         "config": ckpt.get("config", {}),
         "model": ckpt["model"],
     }
@@ -164,17 +170,54 @@ def finalize_checkpoint(ckpt_path: str, out_path: str):
     print(f"[FINALIZE] {out_path} сохранён ({src_mb:.1f} МБ -> {dst_mb:.1f} МБ без optimizer/scaler)")
 
 
+def _resolve_cli_ckpt_and_out(ckpt_arg: str, out_arg: str, drive_dir: str, ext: str):
+    from museum_harness.model_registry import resolve_checkpoint_smart
+    d_root = Path(drive_dir) if drive_dir else Path(".")
+    raw = ckpt_arg.strip()
+    if not raw or raw.lower().startswith("auto") or raw in ("best_val.pt", "latest.pt", "последний finetune_*.pt"):
+        sel = "auto"
+        if raw in ("best_val.pt", "latest.pt"):
+            sel = raw
+        elif "finetune" in raw:
+            ft_list = sorted((d_root / "checkpoints").glob("finetune_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if ft_list:
+                sel = ft_list[0].name
+        resolved, info = resolve_checkpoint_smart(d_root, "frankenstein", sel)
+        if resolved is None:
+            raise FileNotFoundError(f"Не найден чекпоинт на {d_root} (запрос: {raw})")
+        ckpt_file = resolved
+    else:
+        ckpt_file = Path(raw)
+        info = {}
+
+    if not out_arg or out_arg.strip().lower() == "auto":
+        ft_sid = info.get("finetune_speaker_id")
+        m_name = info.get("model_name") or ckpt_file.stem
+        if ft_sid is not None:
+            exp_dir = d_root / "exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            suffix = "_finalized.pt" if ext == ".pt" else ".onnx"
+            out_file = exp_dir / f"{m_name}{suffix}"
+        else:
+            out_file = d_root / ("frankenstein_finalized.pt" if ext == ".pt" else "frankenstein_acoustic.onnx")
+    else:
+        out_file = Path(out_arg)
+    return str(ckpt_file), str(out_file)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Экспорт Франкенштейна в ONNX и синтез речи на CPU")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_exp = sub.add_parser("export", help="Конвертировать чекпоинт PyTorch в ONNX")
-    p_exp.add_argument("--ckpt", required=True)
-    p_exp.add_argument("--out", default="frankenstein_acoustic.onnx")
+    p_exp = sub.add_parser("export", help="Конвертировать чекпоинт PyTorch в ONNX (понимает --ckpt auto)")
+    p_exp.add_argument("--ckpt", default="auto")
+    p_exp.add_argument("--out", default="auto")
+    p_exp.add_argument("--drive-dir", default="")
 
-    p_fin = sub.add_parser("finalize", help="Сжать чекпоинт .pt для инференса (удалить optimizer/scaler)")
-    p_fin.add_argument("--ckpt", required=True)
-    p_fin.add_argument("--out", default="frankenstein_finalized.pt")
+    p_fin = sub.add_parser("finalize", help="Сжать чекпоинт .pt для инференса (понимает --ckpt auto)")
+    p_fin.add_argument("--ckpt", default="auto")
+    p_fin.add_argument("--out", default="auto")
+    p_fin.add_argument("--drive-dir", default="")
 
     p_say = sub.add_parser("say", help="Озвучить фразу или весь benchmark_ru_50.txt через ONNX на CPU")
     p_say.add_argument("--onnx", required=True, help="Путь к frankenstein_acoustic.onnx")
@@ -190,9 +233,12 @@ def main():
 
     args = ap.parse_args()
     if args.cmd == "export":
-        export_checkpoint_to_onnx(args.ckpt, args.out)
+        ck, out_p = _resolve_cli_ckpt_and_out(args.ckpt, args.out, args.drive_dir, ".onnx")
+        Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+        export_checkpoint_to_onnx(ck, out_p)
     elif args.cmd == "finalize":
-        finalize_checkpoint(args.ckpt, args.out)
+        ck, out_p = _resolve_cli_ckpt_and_out(args.ckpt, args.out, args.drive_dir, ".pt")
+        finalize_checkpoint(ck, out_p)
     elif args.cmd == "say":
         cfg = FrankensteinConfig()
         voc = ModularVocoderBridge(args.vocoder_onnx, cfg)

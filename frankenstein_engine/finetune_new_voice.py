@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-finetune_new_voice.py — Быстрое дообучение нового голоса (слоты 2..63+) поверх базового претрейна!
+finetune_new_voice.py — Автоматическое дообучение нового голоса (слоты 5..63+) поверх базового претрейна!
 
-Как в Uberduck Tacotron 2 pipeline:
-- Принимает локальный путь, Google Drive ID или URL базовой претренированной модели;
-- Намертво замораживает `PhonemeEncoder` (чтобы сетка не забыла русскую дикцию даже на 15–30 мин аудио);
-- Сохраняет чекпоинт каждые `--save-every` шагов (с автоподхватом при обрыве Colab) и пишет логи в TensorBoard.
+Поддерживает полный автомат (`auto` для всех полей):
+- сам находит лучший базовый чекпоинт (`best_val.pt` / `frankenstein_finalized.pt` / `latest.pt`);
+- сам берёт только свежезагруженный пользователем `.zip` (`latest_uploaded_manifest.jsonl`), не смешивая с базой;
+- сам определяет пол/высоту нового голоса по медианному F0 (<165 Гц -> мужской донор 0, >=165 Гц -> женский донор 3);
+- сам выбирает первый свободный слот (5, 6, 7...) или продолжает недоученный слот того же голоса при обрыве Colab;
+- сохраняет человеческое название модели (`finetune_<имя>_spk<N>.pt`) и регистрирует её в `last_active_run.json`.
 """
 
 import argparse
+import json
+import os
+import re
+import shutil
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
+from typing import List, Optional, Set, Tuple
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -20,16 +29,136 @@ from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, precompute_features
 from .model import FrankensteinTTS
 from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
+from museum_harness.model_registry import register_active_run, sanitize_model_name
 from museum_harness.spec_plots import save_mel_attn_preview
 
 
+def _is_auto(val: Optional[str]) -> bool:
+    s = str(val or "").strip().lower()
+    return (not s) or s.startswith("auto") or s == "-1"
+
+
+def _resolve_base_ckpt(raw_base: str, ckpt_dir: Path, drive_dir: Path) -> Path:
+    if not _is_auto(raw_base):
+        cand_str = raw_base.split()[0].strip()
+        for local_cand in (Path(cand_str), ckpt_dir / cand_str, drive_dir / cand_str):
+            if local_cand.is_file():
+                return local_cand
+        cache_dir = Path("/content/model_cache") if Path("/content").exists() else ckpt_dir
+        return resolve_remote_or_local_file(raw_base.strip(), cache_dir, "base_pretrained.pt")
+
+    candidates = [
+        ckpt_dir / "best_val.pt",
+        drive_dir / "frankenstein_finalized.pt",
+        ckpt_dir / "latest.pt",
+    ]
+    # Также проверим именованные базовые претрейны в подпапках checkpoints/<name>/best_val.pt
+    if ckpt_dir.exists():
+        sub_bests = sorted(ckpt_dir.glob("*/best_val.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        sub_latests = sorted(ckpt_dir.glob("*/latest.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        step_pts = sorted(ckpt_dir.glob("step_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        candidates.extend(sub_bests + sub_latests + step_pts)
+
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(
+        f"Не найден базовый претрейн в {ckpt_dir}! Сначала обучи базовую модель или укажи Drive ID/URL в BASE_PRETRAINED_CKPT."
+    )
+
+
+def _resolve_manifest_and_voice(raw_manifest: str, data_root: Path) -> Tuple[Path, str]:
+    if not _is_auto(raw_manifest):
+        mp = Path(raw_manifest.strip())
+        if mp.is_file():
+            rows = [json.loads(l) for l in mp.read_text(encoding="utf-8").splitlines() if l.strip()]
+            vname = str(rows[0].get("speaker_name") or mp.stem) if rows else mp.stem
+            return mp, sanitize_model_name(vname, default="custom_voice")
+
+    latest_meta_p = data_root / "latest_uploaded_meta.json"
+    latest_mf_p = data_root / "latest_uploaded_manifest.jsonl"
+    if latest_mf_p.is_file():
+        vname = "custom_voice"
+        if latest_meta_p.is_file():
+            try:
+                vname = json.loads(latest_meta_p.read_text(encoding="utf-8")).get("speaker_name") or vname
+            except Exception:
+                pass
+        return latest_mf_p, sanitize_model_name(vname, default="custom_voice")
+
+    train_mf = data_root / "train_manifest.jsonl"
+    if not train_mf.is_file():
+        raise FileNotFoundError(f"Не найден манифест датасета в {data_root}! Сначала загрузи .zip с голосом на шаге 2.")
+
+    rows = [json.loads(l) for l in train_mf.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not rows:
+        raise RuntimeError(f"Манифест {train_mf} пуст!")
+
+    # Если в train_manifest лежат и базовые голоса (0..4), и новый голос (>=5), выделим только последний добавленный слот!
+    spk_ids = sorted({int(r.get("speaker_id", 0)) for r in rows})
+    custom_ids = [s for s in spk_ids if s >= 5]
+    if custom_ids and len(spk_ids) > 1:
+        top_sid = max(custom_ids)
+        sub_rows = [r for r in rows if int(r.get("speaker_id", 0)) == top_sid]
+        val_mf = data_root / "val_manifest.jsonl"
+        if val_mf.is_file():
+            v_rows = [json.loads(l) for l in val_mf.read_text(encoding="utf-8").splitlines() if l.strip()]
+            sub_rows.extend([r for r in v_rows if int(r.get("speaker_id", 0)) == top_sid])
+        auto_mf = data_root / f"auto_extracted_spk_{top_sid}.jsonl"
+        auto_mf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in sub_rows) + "\n", encoding="utf-8")
+        vname = str(sub_rows[0].get("speaker_name") or f"voice_{top_sid}")
+        return auto_mf, sanitize_model_name(vname, default=f"voice_{top_sid}")
+
+    vname = str(rows[0].get("speaker_name") or "custom_voice")
+    return train_mf, sanitize_model_name(vname, default="custom_voice")
+
+
+def _scan_existing_finetunes(ckpt_dir: Path) -> List[Tuple[Path, int, str, int]]:
+    """Возвращает список (path, slot_id, voice_name, step) для всех finetune_*.pt в папке."""
+    found: List[Tuple[Path, int, str, int]] = []
+    if not ckpt_dir.exists():
+        return found
+    for pt in sorted(ckpt_dir.glob("finetune_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True):
+        slot_guess = None
+        m = re.search(r"spk_?(\d+)", pt.stem)
+        if m:
+            slot_guess = int(m.group(1))
+        try:
+            ck = torch.load(str(pt), map_location="cpu", weights_only=False)
+            sid = int(ck.get("finetune_speaker_id", slot_guess if slot_guess is not None else -1))
+            vname = str(ck.get("model_name") or ck.get("finetune_voice_name") or "")
+            st = int(ck.get("step", 0))
+            if sid >= 0:
+                found.append((pt, sid, vname, st))
+        except Exception:
+            if slot_guess is not None:
+                found.append((pt, slot_guess, "", 0))
+    return found
+
+
+def _estimate_median_f0_hz(rows: list, data_root: Path, max_files: int = 40) -> float:
+    voiced_vals = []
+    for r in rows[:max_files]:
+        wav_rel = Path(r["wav"])
+        f0_p = data_root / wav_rel.with_suffix(".f0.npy")
+        if f0_p.is_file():
+            f0 = np.load(str(f0_p))
+            v = f0[f0 > 55.0]
+            if len(v) > 5:
+                voiced_vals.append(float(np.median(v)))
+    return float(np.median(voiced_vals)) if voiced_vals else 0.0
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Быстрое дообучение нового голоса поверх базового претрейна")
-    ap.add_argument("--base-ckpt", required=True, help="Путь, URL или Google Drive ID базовой претренированной модели")
-    ap.add_argument("--new-manifest", required=True, help="Путь к manifest.jsonl нового голоса")
-    ap.add_argument("--out-ckpt", required=True, help="Куда сохранить дообученный чекпоинт")
-    ap.add_argument("--target-speaker-id", type=int, default=2, help="В какой слот поселить голос (2..63 или выше)")
-    ap.add_argument("--init-from", type=int, default=0, help="Чей тембр взять за основу: 0=живой человек, 1=ретро-TTS")
+    ap = argparse.ArgumentParser(description="Автоматическое дообучение нового голоса поверх базового претрейна")
+    ap.add_argument("--base-ckpt", default="auto", help="Путь, URL, Drive ID или 'auto'")
+    ap.add_argument("--new-manifest", default="auto", help="Путь к manifest.jsonl или 'auto'")
+    ap.add_argument("--out-ckpt", default="auto", help="Куда сохранить чекпоинт или 'auto'")
+    ap.add_argument("--ckpt-dir", default="", help="Папка checkpoints на Google Drive")
+    ap.add_argument("--data-root", default="", help="Папка распакованного датасета")
+    ap.add_argument("--model-name", default="auto", help="Человеческое имя модели/голоса (или 'auto' из имени .zip)")
+    ap.add_argument("--target-speaker-id", default="auto", help="Целевой слот (5..63) или 'auto'")
+    ap.add_argument("--init-from", default="auto", help="Донор тембра (0..4) или 'auto' по высоте голоса")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=500)
@@ -38,32 +167,111 @@ def main():
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = (device.type == "cuda")
+    use_amp = device.type == "cuda"
 
-    out_p = Path(args.out_ckpt)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-
-    # Если out_ckpt уже есть, продолжаем прямо с него (защита от обрыва Colab!)
-    if out_p.exists():
-        ckpt_path = out_p
-        resuming = True
-        print(f"[АВТОПОДХВАТ] Продолжаем файнтюн из {out_p}")
+    # Определяем папки ckpt_dir, drive_dir и data_root
+    if args.ckpt_dir:
+        ckpt_dir = Path(args.ckpt_dir)
+    elif not _is_auto(args.out_ckpt):
+        ckpt_dir = Path(args.out_ckpt).parent
     else:
-        cache_dir = Path("/content/model_cache") if Path("/content").exists() else out_p.parent
-        ckpt_path = resolve_remote_or_local_file(args.base_ckpt, cache_dir, "base_pretrained.pt")
+        ckpt_dir = Path("checkpoints")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    drive_dir = ckpt_dir.parent
+
+    if args.data_root:
+        data_root = Path(args.data_root)
+    elif not _is_auto(args.new_manifest):
+        data_root = Path(args.new_manifest).parent
+    else:
+        data_root = Path("/content/local_data/dataset") if Path("/content/local_data/dataset").exists() else Path("local_data/dataset")
+
+    manifest_p, detected_voice_name = _resolve_manifest_and_voice(args.new_manifest, data_root)
+    model_name = sanitize_model_name(args.model_name, default=detected_voice_name)
+
+    existing_ft = _scan_existing_finetunes(ckpt_dir)
+
+    # 1. Проверяем, нет ли уже начатого файнтюна для этого же имени/слота (защита от обрыва Colab)
+    resume_pt: Optional[Path] = None
+    target_slot: Optional[int] = None
+
+    if not _is_auto(args.target_speaker_id):
+        target_slot = int(str(args.target_speaker_id).split()[0])
+
+    if not _is_auto(args.out_ckpt) and Path(args.out_ckpt).is_file():
+        resume_pt = Path(args.out_ckpt)
+    elif target_slot is not None:
+        for pt, sid, vname, st in existing_ft:
+            if sid == target_slot and (not vname or vname == model_name) and st < args.steps:
+                resume_pt = pt
+                break
+    else:
+        for pt, sid, vname, st in existing_ft:
+            if vname == model_name and st < args.steps:
+                resume_pt = pt
+                target_slot = sid
+                break
+
+    if resume_pt is not None:
+        ckpt_path = resume_pt
+        resuming = True
+    else:
+        ckpt_path = _resolve_base_ckpt(args.base_ckpt, ckpt_dir, drive_dir)
         resuming = False
-        print(f"[СТАРТ] Берём претрейн: {ckpt_path}")
 
     ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     cfg = FrankensteinConfig(**ckpt.get("config", {}))
+    base_active: Set[int] = set(ckpt.get("active_speakers") or [0, 1, 2, 3, 4])
+
+    if target_slot is None:
+        if resuming and "finetune_speaker_id" in ckpt:
+            target_slot = int(ckpt["finetune_speaker_id"])
+        else:
+            occupied = set(base_active) | {sid for _, sid, _, _ in existing_ft}
+            cand = max(5, (max(base_active) + 1) if base_active else 5)
+            while cand in occupied:
+                cand += 1
+            target_slot = cand
+
+    if _is_auto(args.out_ckpt):
+        out_p = resume_pt if resume_pt is not None else (ckpt_dir / f"finetune_{model_name}_spk{target_slot}.pt")
+    else:
+        out_p = Path(args.out_ckpt)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    # Сначала посчитаем фичи (f0/mel/energy), чтобы автоподбор донора сразу увидел реальную высоту голоса!
+    precompute_features(manifest_p.parent, cfg)
+    ds = FrankensteinDataset(manifest_p, manifest_p.parent, cfg)
+    median_f0 = _estimate_median_f0_hz(ds.rows, manifest_p.parent)
+
+    if _is_auto(args.init_from):
+        if median_f0 >= 165.0 and (3 in base_active):
+            donor_slot = 3
+            gender_note = f"{median_f0:.1f} Гц (высокий/женский тон -> живой женский донор #3)"
+        else:
+            donor_slot = 0
+            f0_txt = f"{median_f0:.1f} Гц" if median_f0 > 0 else "авто"
+            gender_note = f"{f0_txt} -> живой мужской донор #0"
+    else:
+        donor_slot = int(str(args.init_from).split()[0])
+        gender_note = f"задан вручную #{donor_slot}"
+
+    print("=" * 76)
+    print(f"[АВТОМАТИКА ФАЙНТЮНА] Имя модели: \"{model_name}\" | Фраз: {len(ds.rows)}")
+    print(f"  • Базовый чекпоинт : {ckpt_path.name} ({'продолжение после паузы' if resuming else 'чистый старт'})")
+    print(f"  • Манифест голоса  : {manifest_p.name}")
+    print(f"  • Донор тембра     : {gender_note}")
+    print(f"  • Целевой слот     : #{target_slot} -> {out_p.name}")
+    print("=" * 76)
+
     model = FrankensteinTTS(cfg).to(device)
     model.load_state_dict(ckpt["model"], strict=True)
 
-    if args.target_speaker_id >= model.cfg.n_speakers:
-        model.expand_speaker_slots(args.target_speaker_id + 8)
+    if target_slot >= model.cfg.n_speakers:
+        model.expand_speaker_slots(target_slot + 8)
 
     if not resuming:
-        model.freeze_for_fast_voice_finetune(args.target_speaker_id, init_from_speaker_id=args.init_from)
+        model.freeze_for_fast_voice_finetune(target_slot, init_from_speaker_id=donor_slot)
         step = 0
     else:
         for p in model.encoder.parameters():
@@ -72,12 +280,10 @@ def main():
             p.requires_grad = False
         step = int(ckpt.get("step", 0))
 
-    manifest_p = Path(args.new_manifest)
-    precompute_features(manifest_p.parent, model.cfg)
-    ds = FrankensteinDataset(manifest_p, manifest_p.parent, model.cfg)
     for r in ds.rows:
-        r["speaker_id"] = args.target_speaker_id
-        r["prosody_id"] = args.target_speaker_id
+        r["speaker_id"] = target_slot
+        r["prosody_id"] = target_slot
+        r["bw_id"] = 1
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
@@ -91,15 +297,31 @@ def main():
     tb = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        tb = SummaryWriter(log_dir=str(out_p.parent / "tb_logs"))
+        tb = SummaryWriter(log_dir=str(out_p.parent / "tb_logs" / f"finetune_{model_name}_spk{target_slot}"))
     except Exception:
         pass
 
+    active_now = sorted(base_active | {target_slot})
+    register_active_run(
+        drive_dir=drive_dir,
+        engine="frankenstein_finetune",
+        model_name=model_name,
+        run_dir=out_p.parent,
+        primary_ckpt=out_p,
+        speaker_id=target_slot,
+        extra={"donor_speaker_id": donor_slot, "median_f0_hz": round(median_f0, 1)},
+    )
+
     def _save():
-        import os, shutil, tempfile
         out_p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "step": step,
+            "engine": "frankenstein_finetune",
+            "model_name": model_name,
+            "finetune_voice_name": model_name,
+            "finetune_speaker_id": target_slot,
+            "donor_speaker_id": donor_slot,
+            "active_speakers": active_now,
             "config": asdict(model.cfg),
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -113,6 +335,15 @@ def main():
                 os.fsync(fh.fileno())
         finally:
             Path(local_tmp).unlink(missing_ok=True)
+        register_active_run(
+            drive_dir=drive_dir,
+            engine="frankenstein_finetune",
+            model_name=model_name,
+            run_dir=out_p.parent,
+            primary_ckpt=out_p,
+            speaker_id=target_slot,
+            extra={"step": step, "donor_speaker_id": donor_slot},
+        )
 
     loader = DataLoader(ds, batch_size=min(args.batch_size, max(1, len(ds))), shuffle=True, collate_fn=collate_tts_batch)
     while step < args.steps:
@@ -133,7 +364,7 @@ def main():
             step += 1
 
             if step % 50 == 0:
-                print(f"[finetune spk={args.target_speaker_id} | шаг {step:05d}/{args.steps}] loss={float(loss):.4f}")
+                print(f"[finetune \"{model_name}\" spk=#{target_slot} | шаг {step:05d}/{args.steps}] loss={float(loss):.4f}")
                 if tb:
                     tb.add_scalar("finetune/loss", float(loss), step)
             if step % args.eval_every == 0:
@@ -141,13 +372,13 @@ def main():
                 tgt_mel_np = batch["target_mel"][0].detach().float().cpu().numpy()
                 attn_np = out["attn"][0].detach().float().cpu().numpy()
                 save_mel_attn_preview(
-                    out_p.parent / "previews" / f"finetune_spk{args.target_speaker_id}_step_{step:06d}.png",
+                    out_p.parent / "previews" / f"finetune_{model_name}_spk{target_slot}_step_{step:06d}.png",
                     tgt_mel_np,
                     pred_mel_np,
                     attn_np,
                     model.retro_cutoff_bin,
                     step,
-                    title_prefix=f"finetune spk{args.target_speaker_id}",
+                    title_prefix=f"finetune {model_name} (#{target_slot})",
                     tb_writer=tb,
                     tb_tag="finetune/mel_and_attn",
                 )
@@ -163,7 +394,7 @@ def main():
     _save()
     if tb:
         tb.close()
-    print(f"[ГОТОВО] Новый голос записан в слот #{args.target_speaker_id} -> {out_p}")
+    print(f"[ГОТОВО] Голос \"{model_name}\" записан в слот #{target_slot} -> {out_p}")
 
 
 if __name__ == "__main__":

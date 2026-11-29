@@ -26,6 +26,7 @@ from .config import FrankensteinConfig
 from .dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler, precompute_features
 from .model import FrankensteinTTS
 from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
+from museum_harness.model_registry import register_active_run
 from museum_harness.spec_plots import save_mel_attn_preview
 
 
@@ -42,10 +43,15 @@ def _safe_copy_to_drive(stage_file: Path, dst_file: Path):
 def save_checkpoint_rotated(ckpt_dir: Path, step: int, model: FrankensteinTTS,
                             optimizer: torch.optim.Optimizer, scaler,
                             keep_milestones: int = 3, is_best: bool = False,
-                            best_val_loss: float = float("inf")):
+                            best_val_loss: float = float("inf"),
+                            model_name: str = "frankenstein_base",
+                            active_speakers=None):
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "step": step,
+        "engine": "frankenstein",
+        "model_name": model_name,
+        "active_speakers": list(active_speakers) if active_speakers is not None else [],
         "best_val_loss": best_val_loss,
         "config": asdict(model.cfg),
         "model": model.state_dict(),
@@ -70,6 +76,16 @@ def save_checkpoint_rotated(ckpt_dir: Path, step: int, model: FrankensteinTTS,
         for old in miles[:-keep_milestones]:
             old.unlink(missing_ok=True)
     stage_pt.unlink(missing_ok=True)
+    primary = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
+    register_active_run(
+        drive_dir=ckpt_dir.parent,
+        engine="frankenstein",
+        model_name=model_name,
+        run_dir=ckpt_dir,
+        primary_ckpt=primary,
+        speaker_id=0,
+        extra={"step": step, "active_speakers": list(active_speakers) if active_speakers is not None else []},
+    )
 
 
 def save_preview_plot(out_png: Path, target_mel: np.ndarray, pred_mel: np.ndarray,
@@ -103,6 +119,7 @@ def main():
     ap = argparse.ArgumentParser(description="Обучение мультиспикерной модели Франкенштейн (64 слота голосов)")
     ap.add_argument("--data-root", required=True, help="Папка распакованного датасета на SSD (/content/local_data/dataset)")
     ap.add_argument("--ckpt-dir", required=True, help="Папка чекпоинтов на Google Drive")
+    ap.add_argument("--model-name", default="frankenstein_base", help="Человеческое имя модели для реестра и экспорта")
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--scale-lr-by-batch", action="store_true", help="Масштабировать lr * sqrt(batch_size / 24)")
@@ -137,6 +154,7 @@ def main():
 
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
+    active_speakers = sorted({int(r["speaker_id"]) for r in train_ds.rows})
 
     base_lr = args.lr * ((args.batch_size / 24.0) ** 0.5) if args.scale_lr_by_batch else args.lr
     model = FrankensteinTTS(cfg).to(device)
@@ -311,11 +329,13 @@ def main():
 
                 if step % args.save_every == 0 or is_best:
                     save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler,
-                                            is_best=is_best, best_val_loss=best_val_loss)
+                                            is_best=is_best, best_val_loss=best_val_loss,
+                                            model_name=args.model_name, active_speakers=active_speakers)
     except KeyboardInterrupt:
         print(f"\n[ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt перед выходом...")
 
-    save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler, best_val_loss=best_val_loss)
+    save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler, best_val_loss=best_val_loss,
+                            model_name=args.model_name, active_speakers=active_speakers)
     if tb_writer is not None:
         tb_writer.close()
     print(f"[ГОТОВО] Чекпоинт шага {step} сохранён в {ckpt_dir / 'latest.pt'}")

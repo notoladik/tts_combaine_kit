@@ -282,15 +282,16 @@ def prepare_colab_dataset(
                 existing_ids.append(int(v["speaker_id"]))
             elif str(k).isdigit():
                 existing_ids.append(int(k))
-        # Если в папке нет распакованного базового датасета (пользователь учит файнтюн со своего zip),
-        # по умолчанию сажаем его первый загруженный голос сразу в слот 2 (чтобы не затереть слоты 0 и 1 претрейна),
-        # если только пользователь не учит с нуля. Но если база распакована (есть 0 и 1), next_sid тоже станет 2!
-        next_sid = (max(existing_ids) + 1) if existing_ids else 0
+        # Если базовый dataset_pack.tar не распаковывался (пользователь загрузил только свой .zip под файнтюн),
+        # начинаем нумерацию сразу со слота 5, чтобы не пересекаться с базовыми слотами 0..4 претрейна.
+        next_sid = (max(existing_ids) + 1) if existing_ids else 5
 
         train_p = ds_dir / "train_manifest.jsonl"
         val_p = ds_dir / "val_manifest.jsonl"
         train_rows = [json.loads(l) for l in train_p.read_text(encoding="utf-8").splitlines() if l.strip()] if train_p.exists() else []
         val_rows = [json.loads(l) for l in val_p.read_text(encoding="utf-8").splitlines() if l.strip()] if val_p.exists() else []
+        last_uploaded_rows = []
+        last_uploaded_meta = None
 
         for idx, src in enumerate(sources):
             sub_dl = dl_tmp / f"src_{idx}"
@@ -313,6 +314,7 @@ def prepare_colab_dataset(
             added = 0
             skipped = 0
             total_sec = 0.0
+            voice_all_rows = []
             for j, (wav_src, raw_txt) in enumerate(pairs, 1):
                 dst_rel = f"wavs/{spk_name}_{j:05d}.wav"
                 dur = _convert_and_clean_to_22k_wav(wav_src, ds_dir / dst_rel)
@@ -339,9 +341,24 @@ def prepare_colab_dataset(
                     val_rows.append(row)
                 else:
                     train_rows.append(row)
+                voice_all_rows.append(row)
                 added += 1
             if not val_rows and train_rows:
                 val_rows.append(train_rows[0])
+            if voice_all_rows:
+                per_voice_p = ds_dir / f"finetune_voice_{sid}_{spk_name}.jsonl"
+                per_voice_p.write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in voice_all_rows) + "\n",
+                    encoding="utf-8",
+                )
+                last_uploaded_rows = voice_all_rows
+                last_uploaded_meta = {
+                    "speaker_id": sid,
+                    "speaker_name": spk_name,
+                    "num_rows": len(voice_all_rows),
+                    "duration_min": round(total_sec / 60.0, 2),
+                    "manifest": str(per_voice_p),
+                }
             print(
                 f"[OK] Голос '{spk_name}' (слот {sid}): принято {added} фраз ({total_sec / 60.0:.1f} мин, "
                 f"автоконвертация -> 22050 Гц моно), отсеяно по длительности: {skipped}"
@@ -350,6 +367,17 @@ def prepare_colab_dataset(
         train_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in train_rows) + "\n", encoding="utf-8")
         val_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in val_rows) + "\n", encoding="utf-8")
         spk_file.write_text(json.dumps(spk_map, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if last_uploaded_rows and last_uploaded_meta:
+            latest_mf = ds_dir / "latest_uploaded_manifest.jsonl"
+            latest_mf.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in last_uploaded_rows) + "\n",
+                encoding="utf-8",
+            )
+            last_uploaded_meta["latest_manifest"] = str(latest_mf)
+            (ds_dir / "latest_uploaded_meta.json").write_text(
+                json.dumps(last_uploaded_meta, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
         (ds_dir / "metadata_coqui.csv").write_text(
             "\n".join(f"{r['wav']}|{r['phonemes']}|{r.get('speaker_name', 'spk')}" for r in train_rows + val_rows) + "\n",
             encoding="utf-8",

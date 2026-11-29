@@ -5,7 +5,7 @@ train_engine.py — Единый диспетчер обучения для Cola
 
 Позволяет выбрать ЛЮБОЙ движок из списка:
   - frankenstein             (основная мультиспикерная модель в PyTorch 2.x)
-  - frankenstein_finetune    (быстрый файнтюн нового голоса в слот 2..63)
+  - frankenstein_finetune    (быстрый авто-файнтюн нового голоса в слот 5..63+)
   - coqui:<arch>             (tacotron2_ddc, glow_tts, fast_pitch, overflow, speedy_speech, vits)
   - legacy:<repo>            (glow_tts, vits_orig, tacotron2_nvidia, forward_tacotron, hifi_gan)
   - piper / matcha_tts       (отдельные современные легковесные пайплайны)
@@ -78,10 +78,12 @@ def _run(cmd, cwd=None):
 
 
 def run_frankenstein(args):
+    m_name = args.model_name.strip() if args.model_name.strip() and not args.model_name.strip().lower().startswith("auto") else "frankenstein_base"
     cmd = [
         sys.executable, "-m", "frankenstein_engine.train",
         "--data-root", args.data_root,
         "--ckpt-dir", str(Path(args.drive_dir) / "checkpoints"),
+        "--model-name", m_name,
         "--batch-size", str(args.batch_size),
         "--lr", str(args.lr),
         "--start-from", args.start_from,
@@ -92,7 +94,7 @@ def run_frankenstein(args):
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
-    if args.base_ckpt.strip() and args.start_from == "fresh":
+    if args.base_ckpt.strip() and not args.base_ckpt.strip().lower().startswith("auto") and args.start_from == "fresh":
         cmd.extend(["--warm-start-ckpt", args.base_ckpt.strip()])
     if args.scale_lr_by_batch:
         cmd.append("--scale-lr-by-batch")
@@ -103,20 +105,25 @@ def run_frankenstein(args):
 
 def run_frankenstein_finetune(args):
     ckpt_dir = Path(args.drive_dir) / "checkpoints"
-    default_base = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
-    base_ckpt = args.base_ckpt.strip() or str(default_base)
-    new_manifest = args.new_manifest.strip() or str(Path(args.data_root) / "train_manifest.jsonl")
-    out_ckpt = str(ckpt_dir / f"finetune_spk_{args.target_speaker_id}.pt")
+    base_ckpt = args.base_ckpt.strip() or "auto"
+    new_manifest = args.new_manifest.strip() or "auto"
+    target_sid = str(args.target_speaker_id).strip() or "auto"
+    init_from = str(args.init_from).strip() or "auto"
+    m_name = args.model_name.strip() or "auto"
     cmd = [
         sys.executable, "-m", "frankenstein_engine.finetune_new_voice",
         "--base-ckpt", base_ckpt,
         "--new-manifest", new_manifest,
-        "--out-ckpt", out_ckpt,
-        "--target-speaker-id", str(args.target_speaker_id),
-        "--init-from", str(args.init_from),
+        "--out-ckpt", "auto",
+        "--ckpt-dir", str(ckpt_dir),
+        "--data-root", str(args.data_root),
+        "--model-name", m_name,
+        "--target-speaker-id", target_sid,
+        "--init-from", init_from,
         "--steps", str(args.max_steps),
         "--save-every", str(min(args.save_every, 500)),
-        "--batch-size", str(args.batch_size),
+        "--eval-every", str(min(args.eval_every, 500)),
+        "--batch-size", str(min(args.batch_size, 16)),
     ]
     _run(cmd)
 
@@ -493,13 +500,14 @@ def main():
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--fork-owner", default="", help="GitHub логин для клонирования своих форков (например, notoladik)")
-    ap.add_argument("--legacy-speaker", default="denis", choices=["denis", "nikolai"], help="Диктор для однодикторных legacy-моделей")
+    ap.add_argument("--legacy-speaker", default="spk0", choices=["spk0", "spk1", "0", "1", "denis", "nikolai"], help="Слот для однодикторных legacy-моделей")
     ap.add_argument("--vocoder-arch", default="parallel_wavegan.v1", help="Вариант архитектуры для ParallelWaveGAN")
-    # Параметры быстрого файнтюна нового голоса
-    ap.add_argument("--base-ckpt", default="")
-    ap.add_argument("--new-manifest", default="")
-    ap.add_argument("--target-speaker-id", type=int, default=2)
-    ap.add_argument("--init-from", type=int, default=0)
+    # Параметры быстрого авто-файнтюна нового голоса (понимают 'auto')
+    ap.add_argument("--model-name", default="auto")
+    ap.add_argument("--base-ckpt", default="auto")
+    ap.add_argument("--new-manifest", default="auto")
+    ap.add_argument("--target-speaker-id", default="auto")
+    ap.add_argument("--init-from", default="auto")
     args = ap.parse_args()
 
     eng = args.engine
