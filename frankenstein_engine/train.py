@@ -45,13 +45,15 @@ def save_checkpoint_rotated(ckpt_dir: Path, step: int, model: FrankensteinTTS,
                             keep_milestones: int = 3, is_best: bool = False,
                             best_val_loss: float = float("inf"),
                             model_name: str = "frankenstein_base",
-                            active_speakers=None):
+                            active_speakers=None,
+                            speaker_f0_hz=None):
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "step": step,
         "engine": "frankenstein",
         "model_name": model_name,
         "active_speakers": list(active_speakers) if active_speakers is not None else [],
+        "speaker_f0_hz": dict(speaker_f0_hz) if speaker_f0_hz else {},
         "best_val_loss": best_val_loss,
         "config": asdict(model.cfg),
         "model": model.state_dict(),
@@ -155,6 +157,18 @@ def main():
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
     active_speakers = sorted({int(r["speaker_id"]) for r in train_ds.rows})
+    speaker_f0_hz = {}
+    for sid in active_speakers:
+        s_vals = []
+        for r in [row for row in train_ds.rows if int(row["speaker_id"]) == sid][:35]:
+            f0_p = data_root / Path(r["wav"]).with_suffix(".f0.npy")
+            if f0_p.is_file():
+                arr = np.load(str(f0_p))
+                voiced = arr[arr > 55.0]
+                if len(voiced) > 5:
+                    s_vals.append(float(np.median(voiced)))
+        if s_vals:
+            speaker_f0_hz[int(sid)] = round(float(np.median(s_vals)), 1)
 
     base_lr = args.lr * ((args.batch_size / 24.0) ** 0.5) if args.scale_lr_by_batch else args.lr
     model = FrankensteinTTS(cfg).to(device)
@@ -330,12 +344,12 @@ def main():
                 if step % args.save_every == 0 or is_best:
                     save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler,
                                             is_best=is_best, best_val_loss=best_val_loss,
-                                            model_name=args.model_name, active_speakers=active_speakers)
+                                            model_name=args.model_name, active_speakers=active_speakers, speaker_f0_hz=speaker_f0_hz)
     except KeyboardInterrupt:
         print(f"\n[ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt перед выходом...")
 
     save_checkpoint_rotated(ckpt_dir, step, model, optimizer, scaler, best_val_loss=best_val_loss,
-                            model_name=args.model_name, active_speakers=active_speakers)
+                            model_name=args.model_name, active_speakers=active_speakers, speaker_f0_hz=speaker_f0_hz)
     if tb_writer is not None:
         tb_writer.close()
     print(f"[ГОТОВО] Чекпоинт шага {step} сохранён в {ckpt_dir / 'latest.pt'}")

@@ -160,6 +160,7 @@ def finalize_checkpoint(ckpt_path: str, out_path: str):
         "finetune_speaker_id": ckpt.get("finetune_speaker_id"),
         "donor_speaker_id": ckpt.get("donor_speaker_id"),
         "active_speakers": ckpt.get("active_speakers", []),
+        "speaker_f0_hz": ckpt.get("speaker_f0_hz", {}),
         "config": ckpt.get("config", {}),
         "model": ckpt["model"],
     }

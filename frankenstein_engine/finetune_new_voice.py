@@ -245,13 +245,21 @@ def main():
     median_f0 = _estimate_median_f0_hz(ds.rows, manifest_p.parent)
 
     if _is_auto(args.init_from):
-        if median_f0 >= 165.0 and (3 in base_active):
+        spk_f0_map = {int(k): float(v) for k, v in (ckpt.get("speaker_f0_hz") or {}).items() if int(k) in base_active and float(v) > 0}
+        if median_f0 > 0 and spk_f0_map:
+            # При близкой высоте слегка предпочитаем живые базовые слоты (0, 3), но работаем с любым набором спикеров
+            donor_slot = min(
+                spk_f0_map.keys(),
+                key=lambda s: abs(spk_f0_map[s] - median_f0) - (8.0 if s in (0, 3) else 0.0),
+            )
+            gender_note = f"{median_f0:.1f} Гц -> ближайший по высоте базовый слот #{donor_slot} ({spk_f0_map[donor_slot]:.1f} Гц)"
+        elif median_f0 >= 165.0 and (3 in base_active):
             donor_slot = 3
-            gender_note = f"{median_f0:.1f} Гц (высокий/женский тон -> живой женский донор #3)"
+            gender_note = f"{median_f0:.1f} Гц -> базовый слот #3"
         else:
-            donor_slot = 0
+            donor_slot = min(base_active) if base_active else 0
             f0_txt = f"{median_f0:.1f} Гц" if median_f0 > 0 else "авто"
-            gender_note = f"{f0_txt} -> живой мужской донор #0"
+            gender_note = f"{f0_txt} -> базовый слот #{donor_slot}"
     else:
         donor_slot = int(str(args.init_from).split()[0])
         gender_note = f"задан вручную #{donor_slot}"
