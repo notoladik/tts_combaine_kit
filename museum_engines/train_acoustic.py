@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--arch", required=True, choices=["dc_tts", "tacotron2", "forward_tacotron"])
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--model-name", default="")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--scale-lr-by-batch", action="store_true")
@@ -60,6 +61,8 @@ def main():
 
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
+    active_speakers = sorted({int(r["speaker_id"]) for r in train_ds.rows})
+    m_name = args.model_name.strip() or ckpt_dir.name
 
     base_lr = args.lr * ((args.batch_size / 16.0) ** 0.5) if args.scale_lr_by_batch else args.lr
     model = build_acoustic_model(args.arch, cfg).to(device)
@@ -159,8 +162,9 @@ def main():
 
             if step % args.save_every == 0 or is_best:
                 payload = {
-                    "step": step, "arch": args.arch, "best_val": best_val,
-                    "config": asdict(cfg), "model": model.state_dict(),
+                    "step": step, "arch": args.arch, "engine": f"museum:{args.arch}",
+                    "model_name": m_name, "active_speakers": active_speakers,
+                    "best_val": best_val, "config": asdict(cfg), "model": model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                 }
                 tmp = ckpt_dir / "latest.pt.tmp"
@@ -168,6 +172,17 @@ def main():
                 tmp.replace(ckpt_dir / "latest.pt")
                 if is_best:
                     torch.save(payload, str(ckpt_dir / "best_val.pt"))
+                try:
+                    from museum_harness.model_registry import register_active_run
+                    drive_guess = ckpt_dir.parents[1] if ckpt_dir.parent.name == "museum_runs" else ckpt_dir.parent
+                    p_best = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
+                    register_active_run(
+                        drive_guess, f"museum:{args.arch}", m_name, ckpt_dir, p_best,
+                        speaker_id=active_speakers[0] if active_speakers else 0,
+                        extra={"step": step, "active_speakers": active_speakers},
+                    )
+                except Exception:
+                    pass
 
     if tb:
         tb.close()

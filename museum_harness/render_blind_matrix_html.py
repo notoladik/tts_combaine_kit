@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 render_blind_matrix_html.py — Собирает наглядную HTML-таблицу для сравнения
-связок «Акустика × Вокодер» на 50 эталонных фразах + рисует мел-спектрограммы!
+связок «Акустика × Вокодер» на эталонных фразах + рисует мел-спектрограммы
+без переключения глобального бэкенда Matplotlib (чтобы не ломать inline-графики в Colab).
 """
 
-import os
-import html
-import base64
 import argparse
+import base64
+import html
+import os
 from io import BytesIO
 from pathlib import Path
 import numpy as np
@@ -17,9 +18,8 @@ import numpy as np
 def render_mel_png_base64(wav_path: Path) -> str:
     try:
         import soundfile as sf
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
     except ImportError:
         return ""
 
@@ -37,21 +37,25 @@ def render_mel_png_base64(wav_path: Path) -> str:
         frames.append(np.log10(np.maximum(spec, 1e-5)))
     mat = np.stack(frames, axis=1)
 
-    fig, ax = plt.subplots(figsize=(4.2, 1.6), dpi=110)
+    fig = Figure(figsize=(4.2, 1.6), dpi=110)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     ax.imshow(mat, origin="lower", aspect="auto", cmap="magma", vmin=-4.5, vmax=1.5)
-    bin_7200 = int(7200.0 / (sr / 2.0) * (mat.shape[0] - 1))
-    if 0 < bin_7200 < mat.shape[0]:
-        ax.axhline(bin_7200, color="#00ffcc", linestyle="--", linewidth=0.8)
-    ax.set_yticks([0, bin_7200, mat.shape[0] - 1])
-    ax.set_yticklabels(["0", "7.2k", f"{sr//2000}k"], fontsize=7, color="#ddd")
+    bin_7600 = int(7600.0 / (sr / 2.0) * (mat.shape[0] - 1))
+    if 0 < bin_7600 < mat.shape[0]:
+        ax.axhline(bin_7600, color="#00ffcc", linestyle="--", linewidth=0.8)
+        ax.set_yticks([0, bin_7600, mat.shape[0] - 1])
+        ax.set_yticklabels(["0", "7.6k", f"{sr / 1000:.1f}k"], fontsize=7, color="#ddd")
+    else:
+        ax.set_yticks([0, mat.shape[0] - 1])
+        ax.set_yticklabels(["0", f"{sr / 2000:.1f}k"], fontsize=7, color="#ddd")
     ax.set_xticks([])
     fig.patch.set_facecolor("#14161f")
     ax.set_facecolor("#14161f")
-    plt.tight_layout(pad=0.2)
+    fig.tight_layout(pad=0.2)
 
     buf = BytesIO()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
+    canvas.print_png(buf)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -93,7 +97,7 @@ def build_html(samples_root: Path, benchmark_path: Path, out_html: Path):
   img {{ width:220px; border-radius:4px; display:block; }}
   .hint {{ color:#8be9fd; font-size:13px; margin-bottom:12px; }}
 </style></head><body>
-<h2>Сравнение движков TTS и вокодеров (пунктир на спектре = 7.6 кГц граница узкополосного спектра)</h2>
+<h2>Сравнение движков TTS и вокодеров (пунктир на спектре = 7.6 кГц)</h2>
 <div class="hint">Систем найдено: {len(systems)} | Эталонных фраз: {len(phrases)}</div>
 <table><thead><tr><th>Фраза</th>{headers}</tr></thead>
 <tbody>{''.join(rows_html)}</tbody></table>

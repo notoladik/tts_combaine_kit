@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-infer_custom_text.py — Озвучка СВОЕГО текста сразу всеми обученными движками
-(и сравнение разных вокодеров на одном выбранном движке) + лёгкий локальный CLI-режим для CPU.
+infer_custom_text.py — Универсальный инференс ЛЮБОГО обученного движка (Франкенштейн .pt/.onnx,
+музейные PyTorch Tacotron2 / DC-TTS / ForwardTacotron, Coqui, Piper, Matcha-TTS, legacy GitHub)
+и динамическое сравнение всех голосов, движков и вокодеров без хардкода.
 """
 
-import sys
+import argparse
 import html
 import json
-import argparse
+import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frankenstein_engine.config import FrankensteinConfig
 from frankenstein_engine.frontend_ru import text_to_phonemes_and_ids
-from frankenstein_engine.vocoder_bridge import ModularVocoderBridge, mel_to_wav_griffin_lim
+from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
+from frankenstein_engine.vocoder_bridge import (
+    ModularVocoderBridge,
+    discover_trained_vocoders,
+    mel_to_wav_griffin_lim,
+    resolve_remote_or_local_file,
+)
+from museum_harness.model_registry import (
+    discover_all_models,
+    inspect_pt_light,
+    resolve_checkpoint_smart,
+)
 from museum_harness.render_blind_matrix_html import render_mel_png_base64
 
 
@@ -35,7 +47,7 @@ def maybe_auto_stress(text: str) -> str:
 
 
 def parse_speaker_weighting(spec: str) -> Dict[int, float]:
-    """Разбирает строку весов в стиле Uberduck (`0:0.5 1:0.5` или `1:1.25 0:-0.25`) в словарь."""
+    """Разбирает строку весов (`0:0.5 3:0.5` или `1:1.25 0:-0.25`) в словарь."""
     weights: Dict[int, float] = {}
     for token in (spec or "").strip().split():
         if ":" not in token:
@@ -43,6 +55,364 @@ def parse_speaker_weighting(spec: str) -> Dict[int, float]:
         sid_str, w_str = token.split(":", 1)
         weights[int(sid_str)] = float(w_str)
     return weights
+
+
+def _load_speakers_json_map(speakers_json: Optional[str]) -> Dict[int, str]:
+    if not speakers_json:
+        return {}
+    p = Path(speakers_json)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out: Dict[int, str] = {}
+        if isinstance(data, dict):
+            for name, info in data.items():
+                if isinstance(info, dict) and "speaker_id" in info:
+                    out[int(info["speaker_id"])] = str(name)
+        return out
+    except Exception:
+        return {}
+
+
+def resolve_active_speakers_from_ckpt(
+    ck: Optional[Dict[str, Any]],
+    spk_names: Optional[Dict[int, str]] = None,
+) -> List[int]:
+    """Извлекает реальный список обученных слотов из чекпоинта и speakers.json без хардкода."""
+    ids = set()
+    if isinstance(ck, dict):
+        for s in ck.get("active_speakers") or []:
+            ids.add(int(s))
+        if ck.get("finetune_speaker_id") is not None:
+            ids.add(int(ck["finetune_speaker_id"]))
+        for k in (ck.get("speaker_f0_hz") or {}).keys():
+            try:
+                ids.add(int(k))
+            except Exception:
+                pass
+    if spk_names:
+        ids.update(int(k) for k in spk_names.keys())
+    return sorted(ids) if ids else [0, 1]
+
+
+def extract_canonical_mel_from_wav(wav: np.ndarray, sr: int, cfg: Optional[FrankensteinConfig] = None) -> np.ndarray:
+    """Извлекает канонический 80-канальный Log-Mel из любого синтезированного WAV (включая E2E движки)."""
+    import torch
+    cfg = cfg or FrankensteinConfig()
+    audio = np.asarray(wav, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != cfg.sample_rate and audio.size > 0:
+        from scipy.signal import resample_poly
+        from math import gcd
+        g = gcd(int(cfg.sample_rate), int(sr))
+        audio = resample_poly(audio, cfg.sample_rate // g, sr // g).astype(np.float32)
+    if audio.size < cfg.n_fft:
+        audio = np.pad(audio, (0, cfg.n_fft - audio.size))
+    ext = CanonicalMelExtractor(cfg)
+    with torch.no_grad():
+        mel = ext(torch.from_numpy(audio).unsqueeze(0)).squeeze(0).numpy()
+    return mel
+
+
+def build_smart_vocoder_bridge(
+    drive_dir: Optional[Path],
+    cfg: FrankensteinConfig,
+    vocoder_mode: str = "bigvgan_pt",
+    vocoder_source: str = "",
+    vocoder_config: str = "",
+    device: str = "auto",
+) -> ModularVocoderBridge:
+    """Создаёт мост вокодера с поддержкой своих обученных вокодеров на Google Drive (.onnx и museum_vocoder_pt)."""
+    v_src = (vocoder_source or "").strip()
+    trained = discover_trained_vocoders(drive_dir) if drive_dir and Path(drive_dir).exists() else []
+
+    if vocoder_mode in ("trained_auto", "auto_with_bigvgan"):
+        if v_src:
+            p = Path(v_src)
+            if p.suffix.lower() == ".onnx":
+                return ModularVocoderBridge(onnx_path=v_src, cfg=cfg, mode="onnx", device=device)
+            return ModularVocoderBridge(cfg=cfg, mode="museum_vocoder_pt", museum_vocoder_ckpt=v_src, device=device)
+        for tv in trained:
+            if tv["kind"] == "onnx":
+                return ModularVocoderBridge(onnx_path=str(tv["path"]), cfg=cfg, mode="onnx", device=device)
+            if tv["kind"] == "museum_vocoder_pt":
+                return ModularVocoderBridge(cfg=cfg, mode="museum_vocoder_pt", museum_vocoder_ckpt=str(tv["path"]), device=device)
+        if vocoder_mode == "trained_auto":
+            raise FileNotFoundError("В DRIVE_DIR/vocoders и museum_runs/vocoder_* пока нет своих обученных вокодеров!")
+        vocoder_mode = "bigvgan_pt"
+
+    onnx_cands = [tv["path"] for tv in trained if tv["kind"] == "onnx"]
+    pt_cands = [tv["path"] for tv in trained if tv["kind"] == "museum_vocoder_pt"]
+
+    v_onnx = v_src if (vocoder_mode == "onnx" and v_src) else (str(onnx_cands[0]) if onnx_cands else None)
+    m_pt = v_src if (vocoder_mode == "museum_vocoder_pt" and v_src) else (str(pt_cands[0]) if pt_cands else None)
+
+    return ModularVocoderBridge(
+        onnx_path=v_onnx,
+        cfg=cfg,
+        mode=vocoder_mode,
+        hifigan_ckpt=v_src if vocoder_mode == "hifigan_pt" else None,
+        hifigan_config=vocoder_config.strip() if (vocoder_mode == "hifigan_pt" and vocoder_config.strip()) else None,
+        vocos_ckpt=v_src if vocoder_mode == "vocos_pt" else None,
+        vocos_config=vocoder_config.strip() if (vocoder_mode == "vocos_pt" and vocoder_config.strip()) else None,
+        museum_vocoder_ckpt=m_pt,
+        bigvgan_repo=v_src if (vocoder_mode == "bigvgan_pt" and v_src) else "nvidia/bigvgan_v2_22khz_80band_256x",
+        device=device,
+    )
+
+
+def _synth_legacy_checkpoint(
+    engine_tag: str,
+    ckpt_path: Path,
+    phoneme_ids: List[int],
+    speaker_id: int,
+    vocoder_bridge: ModularVocoderBridge,
+    device: str = "auto",
+) -> Tuple[np.ndarray, int, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Запускает инференс оригинальных репозиториев legacy:* (vits_orig, glow_tts, tacotron2_nvidia)."""
+    import torch
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    repo_key = engine_tag.split(":", 1)[-1]
+    legacy_root = Path("/content/legacy_repos") if Path("/content").exists() else Path("legacy_museum_repos")
+    repo_dir = legacy_root / repo_key
+    if not repo_dir.exists():
+        from museum_harness.train_engine import _ensure_legacy_repo
+        repo_dir = _ensure_legacy_repo(repo_key, legacy_root, "notoladik")
+
+    run_dir = ckpt_path.parent
+    cfg_json = run_dir / "canonical_config.json"
+
+    if repo_key in ("vits_orig", "glow_tts") and cfg_json.exists():
+        if str(repo_dir) not in sys.path:
+            sys.path.insert(0, str(repo_dir))
+        import utils as leg_utils
+        import models as leg_models
+        hps = leg_utils.get_hparams_from_file(str(cfg_json))
+        n_sym = len(getattr(hps, "symbols", [])) or 140
+        if repo_key == "vits_orig":
+            net_g = leg_models.SynthesizerTrn(
+                n_sym,
+                hps.data.filter_length // 2 + 1,
+                hps.train.segment_size // hps.data.hop_length,
+                n_speakers=hps.data.n_speakers,
+                **hps.model,
+            ).to(dev).eval()
+            leg_utils.load_checkpoint(str(ckpt_path), net_g, None)
+            x = torch.tensor([phoneme_ids], dtype=torch.long, device=dev)
+            x_len = torch.tensor([len(phoneme_ids)], dtype=torch.long, device=dev)
+            sid = torch.tensor([min(speaker_id, max(0, hps.data.n_speakers - 1))], dtype=torch.long, device=dev)
+            with torch.no_grad():
+                out = net_g.infer(x, x_len, sid=sid, noise_scale=0.667, noise_scale_w=0.8, length_scale=1.0)
+                wav = out[0][0, 0].cpu().numpy().astype(np.float32)
+                attn = out[1][0, 0].cpu().numpy() if len(out) > 1 and out[1] is not None else None
+            return wav, int(hps.data.sampling_rate), None, attn
+        else:
+            net_g = leg_models.FlowGenerator(
+                n_vocab=n_sym,
+                out_channels=hps.data.n_mel_channels,
+                **hps.model,
+            ).to(dev).eval()
+            leg_utils.load_checkpoint(str(ckpt_path), net_g, None)
+            x = torch.tensor([phoneme_ids], dtype=torch.long, device=dev)
+            x_len = torch.tensor([len(phoneme_ids)], dtype=torch.long, device=dev)
+            with torch.no_grad():
+                (mel_t, *_), attn_t, *_ = net_g(x, x_len, gen=True, noise_scale=0.667, length_scale=1.0)
+            mel = mel_t[0].cpu().numpy()
+            attn = attn_t[0, 0].cpu().numpy() if attn_t is not None else None
+            wav = vocoder_bridge.decode(mel)
+            return wav, 22050, mel, attn
+
+    raise RuntimeError(f"Инференс для {engine_tag} ({ckpt_path.name}) требует валидного чекпоинта и конфига.")
+
+
+def synth_single_universal(
+    raw_text: str,
+    drive_dir: Path,
+    engine_target: str = "auto",
+    model_select: str = "auto",
+    custom_model_source: str = "",
+    speaker_id: Optional[int] = None,
+    morph_speaker_b: Optional[int] = None,
+    morph_alpha: float = 0.0,
+    speaker_weighting: str = "",
+    prosody_id: Optional[int] = None,
+    length_scale: float = 1.0,
+    pitch_shift_semitones: float = 0.0,
+    noise_scale: float = 0.45,
+    vocoder_mode: str = "bigvgan_pt",
+    vocoder_source: str = "",
+    vocoder_config: str = "",
+    auto_stress: bool = True,
+    device: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Универсальная озвучка одной фразы ЛЮБЫМ движком из реестра (или внешним URL/Drive ID).
+    Возвращает звук, предсказанный мел (если акустика), реальный мел WAV (всегда), матрицу выравнивания и метаданные.
+    """
+    import torch
+
+    drive_dir = Path(drive_dir)
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    cfg = FrankensteinConfig()
+
+    text_in = maybe_auto_stress(raw_text) if auto_stress else raw_text.strip()
+    phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
+
+    cache_dir = Path("/content/model_cache") if Path("/content").exists() else Path("vocoder_cache")
+    if custom_model_source and custom_model_source.strip():
+        ext_guess = ".onnx" if custom_model_source.strip().lower().endswith(".onnx") else ".pt"
+        ckpt_file = resolve_remote_or_local_file(custom_model_source.strip(), cache_dir, f"custom_model{ext_guess}")
+        info = inspect_pt_light(ckpt_file)
+    else:
+        ckpt_file, info = resolve_checkpoint_smart(drive_dir, engine_target, model_select)
+
+    if ckpt_file is None or not ckpt_file.exists():
+        raise FileNotFoundError(
+            f"Не найдена обученная модель для запроса engine='{engine_target}', select='{model_select}' в {drive_dir}!"
+        )
+
+    eng = str(info.get("engine") or "frankenstein")
+    is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig")
+    voc = None if is_e2e else build_smart_vocoder_bridge(
+        drive_dir, cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
+    )
+
+    pred_mel: Optional[np.ndarray] = None
+    attn: Optional[np.ndarray] = None
+    retro_bin: Optional[int] = None
+    active_spks: List[int] = info.get("active_speakers") or [0]
+    used_sid = int(speaker_id) if speaker_id is not None else int(info.get("finetune_speaker_id") or (active_spks[0] if active_spks else 0))
+
+    if eng in ("frankenstein", "frankenstein_finetune"):
+        from frankenstein_engine.model import FrankensteinTTS
+        ck = torch.load(str(ckpt_file), map_location=dev, weights_only=False)
+        m_cfg = FrankensteinConfig(**ck.get("config", {}))
+        tts = FrankensteinTTS(m_cfg).to(dev).eval()
+        tts.load_state_dict(ck["model"])
+        active_spks = resolve_active_speakers_from_ckpt(ck)
+        if speaker_id is None:
+            ft_s = ck.get("finetune_speaker_id")
+            used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
+        spk_w = parse_speaker_weighting(speaker_weighting)
+        p_id = int(prosody_id) if prosody_id is not None else used_sid
+        with torch.no_grad():
+            out = tts.infer(
+                torch.tensor([pids], dtype=torch.long, device=dev),
+                torch.tensor([lids], dtype=torch.long, device=dev),
+                speaker_id=used_sid,
+                prosody_id=p_id,
+                bw_id=1,
+                morph_speaker_b=morph_speaker_b if (not spk_w and morph_alpha > 0 and morph_speaker_b is not None) else None,
+                morph_alpha=morph_alpha if not spk_w else 0.0,
+                speaker_weights=spk_w or None,
+                active_speaker_ids=active_spks,
+                length_scale=length_scale,
+                pitch_shift_semitones=pitch_shift_semitones,
+                noise_scale=noise_scale,
+            )
+        pred_mel = out["mel"][0].cpu().numpy()
+        attn = out["attn"][0].cpu().numpy()
+        retro_bin = tts.retro_cutoff_bin
+        wav = voc.decode(pred_mel)
+        sr = m_cfg.sample_rate
+
+    elif eng == "frankenstein_onnx":
+        import onnxruntime as ort
+        sess = ort.InferenceSession(str(ckpt_file), providers=["CPUExecutionProvider"])
+        sp_b = int(morph_speaker_b) if (morph_alpha > 0 and morph_speaker_b is not None) else used_sid
+        p_id = int(prosody_id) if prosody_id is not None else used_sid
+        inputs = {
+            "phoneme_ids": np.asarray([pids], dtype=np.int64),
+            "lang_ids": np.asarray([lids], dtype=np.int64),
+            "speaker_a": np.asarray([used_sid], dtype=np.int64),
+            "speaker_b": np.asarray([sp_b], dtype=np.int64),
+            "morph_alpha": np.asarray([float(morph_alpha)], dtype=np.float32),
+            "prosody_id": np.asarray([p_id], dtype=np.int64),
+            "bw_id": np.asarray([1], dtype=np.int64),
+            "scales": np.asarray([float(length_scale), 1.0, float(pitch_shift_semitones), float(noise_scale)], dtype=np.float32),
+        }
+        pred_mel = sess.run(["log_mel"], inputs)[0][0]
+        wav = voc.decode(pred_mel)
+        sr = cfg.sample_rate
+
+    elif eng.startswith("museum:"):
+        from museum_engines.train_acoustic import build_acoustic_model
+        arch = eng.split(":", 1)[1]
+        ck = torch.load(str(ckpt_file), map_location=dev, weights_only=False)
+        m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
+        model = build_acoustic_model(arch, m_cfg).to(dev).eval()
+        model.load_state_dict(ck["model"])
+        active_spks = resolve_active_speakers_from_ckpt(ck)
+        if speaker_id is None:
+            used_sid = active_spks[0] if active_spks else 0
+        with torch.no_grad():
+            out = model.infer(torch.tensor([pids], dtype=torch.long, device=dev), speaker_id=used_sid, bw_id=1)
+        pred_mel = out["mel"][0].cpu().numpy()
+        attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
+        retro_bin = getattr(model, "retro_cutoff_bin", None)
+        wav = voc.decode(pred_mel)
+        sr = m_cfg.sample_rate
+
+    elif eng == "piper":
+        import io
+        import wave
+        from piper import PiperVoice
+        voice = PiperVoice.load(str(ckpt_file))
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            voice.synthesize(raw_text.replace("+", ""), wf)
+        buf.seek(0)
+        wav, sr = sf.read(buf, dtype="float32")
+        active_spks = [0]
+
+    elif eng == "matcha_tts":
+        from matcha.models.matcha_tts import MatchaTTS
+        m = MatchaTTS.load_from_checkpoint(str(ckpt_file), map_location=dev).eval()
+        seq = torch.tensor([pids], dtype=torch.long, device=dev)
+        seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+        with torch.no_grad():
+            out = m.synthesise(seq, seq_len, n_timesteps=10, spks=torch.tensor([used_sid], device=dev), length_scale=length_scale)
+        pred_mel = out["mel"][0].cpu().numpy()
+        attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
+        wav = voc.decode(pred_mel)
+        sr = 22050
+
+    elif eng.startswith("coqui:"):
+        from TTS.utils.synthesizer import Synthesizer
+        cfg_json = ckpt_file.parent / "config.json"
+        syn = Synthesizer(tts_checkpoint=str(ckpt_file), tts_config_path=str(cfg_json), use_cuda=(dev == "cuda"))
+        sm = getattr(getattr(syn, "tts_model", None), "speaker_manager", None)
+        avail = list(getattr(sm, "name_to_id", {}).keys()) if sm else []
+        spk_arg = avail[min(used_sid, len(avail) - 1)] if avail else None
+        wav = np.asarray(syn.tts(phon_str, speaker_name=spk_arg), dtype=np.float32)
+        sr = int(syn.output_sample_rate)
+
+    elif eng.startswith("legacy:"):
+        wav, sr, pred_mel, attn = _synth_legacy_checkpoint(eng, ckpt_file, pids, used_sid, voc, device=dev)
+
+    else:
+        raise ValueError(f"Неизвестный тип движка: {eng} ({ckpt_file})")
+
+    wav_mel = extract_canonical_mel_from_wav(wav, sr, cfg)
+    voc_label = "встроенный E2E" if is_e2e else (voc.pt_kind or "griffin_lim")
+    return {
+        "wav": wav,
+        "sr": sr,
+        "pred_mel": pred_mel,
+        "wav_mel": wav_mel,
+        "attn": attn,
+        "retro_bin": retro_bin,
+        "engine": eng,
+        "ckpt_path": ckpt_file,
+        "model_label": f"{eng} | {ckpt_file.name}",
+        "vocoder_label": voc_label,
+        "speaker_id": used_sid,
+        "active_speakers": active_spks,
+        "stressed": text_in,
+        "phonemes": phon_str,
+    }
 
 
 def synth_frankenstein_variants(
@@ -54,28 +424,20 @@ def synth_frankenstein_variants(
     device: str = "auto",
     vocoder_bridge: Optional[ModularVocoderBridge] = None,
     speaker_weighting: str = "",
-    active_speakers: Optional[List[Tuple[int, str, int]]] = None,
+    spk_names: Optional[Dict[int, str]] = None,
+    speaker_mode: str = "all",
+    single_speaker_id: int = 0,
+    extra_ckpts: Optional[List[Path]] = None,
 ) -> Tuple[List[Tuple[str, Path]], Optional[np.ndarray]]:
-    """Генерирует пресеты Франкенштейна (и при наличии active_speakers — прогон по всем спикерам)."""
+    """
+    Динамически синтезирует реальные обученные слоты из чекпоинта Франкенштейна (без хардкода spk1_retro / bw_id=0!)
+    плюс все дополнительные дообученные модели (finetune_*.pt / именованные модели), если переданы.
+    """
     cfg = FrankensteinConfig()
     voc = vocoder_bridge or ModularVocoderBridge(str(vocoder_onnx) if vocoder_onnx else None, cfg)
     _, pids, lids = text_to_phonemes_and_ids(text_stressed)
-
-    presets: List[Tuple[str, int, int, float, int, int]] = [
-        ("frankenstein_spk0_studio", 0, 0, 0.0, 0, 1),
-        ("frankenstein_spk1_retro", 1, 1, 0.0, 1, 0),
-        ("frankenstein_spk1_wide", 1, 1, 0.0, 0, 1),
-        ("frankenstein_mix_50_50", 0, 1, 0.5, 0, 1),
-        ("frankenstein_hyper_retro_125", 0, 1, 1.25, 0, 1),
-    ]
-    if active_speakers:
-        known_ids = {p[1] for p in presets}
-        for sid, sname, bw in active_speakers:
-            if sid not in known_ids:
-                presets.append((f"frankenstein_spk{sid}_{sname}", sid, sid, 0.0, sid, bw))
-
+    spk_names = spk_names or {}
     custom_weights = parse_speaker_weighting(speaker_weighting)
-    active_ids = [s[0] for s in active_speakers] if active_speakers else [0, 1]
 
     results: List[Tuple[str, Path]] = []
     saved_mel: Optional[np.ndarray] = None
@@ -85,69 +447,91 @@ def synth_frankenstein_variants(
         from frankenstein_engine.model import FrankensteinTTS
 
         dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-        ck = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
-        m_cfg = FrankensteinConfig(**ck.get("config", {}))
-        tts = FrankensteinTTS(m_cfg).to(dev).eval()
-        tts.load_state_dict(ck["model"], strict=True)
+        all_ckpts = [ckpt_path] + [p for p in (extra_ckpts or []) if p.exists() and p.resolve() != ckpt_path.resolve()]
 
         p_t = torch.tensor([pids], dtype=torch.long, device=dev)
         l_t = torch.tensor([lids], dtype=torch.long, device=dev)
 
-        with torch.no_grad():
-            if custom_weights:
-                mel = tts.infer(
-                    p_t, l_t,
-                    prosody_id=0,
-                    bw_id=1,
-                    speaker_weights=custom_weights,
-                    active_speaker_ids=active_ids,
-                    noise_scale=0.45,
-                )["mel"][0].cpu().numpy()
-                saved_mel = mel
-                wav = voc.decode(mel)
-                out_wav = out_dir / "frankenstein_custom_mix.wav"
-                sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
-                results.append(("frankenstein_custom_mix", out_wav))
+        for idx_c, cur_pt in enumerate(all_ckpts):
+            ck = torch.load(str(cur_pt), map_location=dev, weights_only=False)
+            m_cfg = FrankensteinConfig(**ck.get("config", {}))
+            tts = FrankensteinTTS(m_cfg).to(dev).eval()
+            tts.load_state_dict(ck["model"], strict=True)
 
-            for name, sp_a, sp_b, alpha, pros, bw in presets:
-                mel = tts.infer(
-                    p_t, l_t,
-                    speaker_id=sp_a,
-                    prosody_id=pros,
-                    bw_id=bw,
-                    morph_speaker_b=sp_b if alpha > 0 else None,
-                    morph_alpha=alpha,
-                    noise_scale=0.45,
-                )["mel"][0].cpu().numpy()
-                if name == "frankenstein_spk0_studio" and saved_mel is None:
+            active_ids = resolve_active_speakers_from_ckpt(ck, spk_names if idx_c == 0 else None)
+            ft_sid = ck.get("finetune_speaker_id")
+            m_tag = ck.get("model_name") or cur_pt.stem
+
+            if idx_c > 0 and ft_sid is not None:
+                slots_to_run = [int(ft_sid)]
+            elif speaker_mode == "single":
+                slots_to_run = [int(single_speaker_id) if int(single_speaker_id) in active_ids else active_ids[0]]
+            else:
+                slots_to_run = active_ids
+
+            with torch.no_grad():
+                if idx_c == 0 and custom_weights:
+                    mel = tts.infer(
+                        p_t, l_t, prosody_id=active_ids[0], bw_id=1,
+                        speaker_weights=custom_weights, active_speaker_ids=active_ids, noise_scale=0.45,
+                    )["mel"][0].cpu().numpy()
                     saved_mel = mel
-                wav = voc.decode(mel)
-                out_wav = out_dir / f"{name}.wav"
-                sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
-                results.append((name, out_wav))
+                    wav = voc.decode(mel)
+                    out_wav = out_dir / "frankenstein_custom_mix.wav"
+                    sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
+                    results.append(("frankenstein_custom_mix", out_wav))
+
+                for sid in slots_to_run:
+                    sname = spk_names.get(sid, f"slot{sid}")
+                    prefix = "frankenstein" if idx_c == 0 else f"ft_{m_tag}"
+                    label = f"{prefix}__spk{sid}_{sname}"
+                    mel = tts.infer(
+                        p_t, l_t, speaker_id=sid, prosody_id=sid, bw_id=1, noise_scale=0.45,
+                    )["mel"][0].cpu().numpy()
+                    if saved_mel is None:
+                        saved_mel = mel
+                    wav = voc.decode(mel)
+                    out_wav = out_dir / f"{label}.wav"
+                    sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
+                    results.append((label, out_wav))
+
+                if idx_c == 0 and speaker_mode == "all_plus_morph" and len(active_ids) >= 2:
+                    sa, sb = active_ids[0], active_ids[-1]
+                    label = f"frankenstein__morph50_spk{sa}_spk{sb}"
+                    mel = tts.infer(
+                        p_t, l_t, speaker_id=sa, prosody_id=sa, bw_id=1,
+                        morph_speaker_b=sb, morph_alpha=0.5, noise_scale=0.45,
+                    )["mel"][0].cpu().numpy()
+                    wav = voc.decode(mel)
+                    out_wav = out_dir / f"{label}.wav"
+                    sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
+                    results.append((label, out_wav))
         return results, saved_mel
 
     if onnx_path and onnx_path.exists():
         import onnxruntime as ort
         sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-        for name, sp_a, sp_b, alpha, pros, bw in presets:
+        slots_to_run = [int(single_speaker_id)] if speaker_mode == "single" else (sorted(spk_names.keys()) or [0, 1, 2, 3, 4])
+        for sid in slots_to_run:
+            sname = spk_names.get(sid, f"slot{sid}")
+            label = f"frankenstein_onnx__spk{sid}_{sname}"
             inputs = {
                 "phoneme_ids": np.asarray([pids], dtype=np.int64),
                 "lang_ids": np.asarray([lids], dtype=np.int64),
-                "speaker_a": np.asarray([sp_a], dtype=np.int64),
-                "speaker_b": np.asarray([sp_b], dtype=np.int64),
-                "morph_alpha": np.asarray([alpha], dtype=np.float32),
-                "prosody_id": np.asarray([pros], dtype=np.int64),
-                "bw_id": np.asarray([bw], dtype=np.int64),
+                "speaker_a": np.asarray([sid], dtype=np.int64),
+                "speaker_b": np.asarray([sid], dtype=np.int64),
+                "morph_alpha": np.asarray([0.0], dtype=np.float32),
+                "prosody_id": np.asarray([sid], dtype=np.int64),
+                "bw_id": np.asarray([1], dtype=np.int64),
                 "scales": np.asarray([1.0, 1.0, 0.0, 0.45], dtype=np.float32),
             }
             mel = sess.run(["log_mel"], inputs)[0][0]
-            if name == "frankenstein_spk0_studio" and saved_mel is None:
+            if saved_mel is None:
                 saved_mel = mel
             wav = voc.decode(mel)
-            out_wav = out_dir / f"{name}.wav"
+            out_wav = out_dir / f"{label}.wav"
             sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
-            results.append((name, out_wav))
+            results.append((label, out_wav))
 
     return results, saved_mel
 
@@ -158,8 +542,11 @@ def synth_museum_engines(
     vocoder_bridge: ModularVocoderBridge,
     out_dir: Path,
     device: str = "auto",
+    speaker_mode: str = "all",
+    single_speaker_id: int = 0,
+    spk_names: Optional[Dict[int, str]] = None,
 ) -> List[Tuple[str, Path]]:
-    """Ищет обученные чистые PyTorch-модели `museum_*` (dc_tts, tacotron2, forward_tacotron) и синтезирует речь."""
+    """Динамически находит ВСЕ обученные PyTorch-модели `museum_*` (включая именованные папки) и синтезирует речь."""
     results: List[Tuple[str, Path]] = []
     if not museum_runs_dir.exists():
         return results
@@ -173,74 +560,103 @@ def synth_museum_engines(
     cfg = FrankensteinConfig()
     _, pids, _ = text_to_phonemes_and_ids(text_stressed)
     p_t = torch.tensor([pids], dtype=torch.long, device=dev)
+    spk_names = spk_names or {}
 
-    for arch in ("dc_tts", "tacotron2", "forward_tacotron"):
-        run_dir = museum_runs_dir / f"museum_{arch}"
+    for run_dir in sorted(p for p in museum_runs_dir.iterdir() if p.is_dir()):
+        if "vocoder" in run_dir.name.lower():
+            continue
         ckpt_p = (run_dir / "best_val.pt") if (run_dir / "best_val.pt").exists() else (run_dir / "latest.pt")
         if not ckpt_p.exists():
             continue
         try:
             ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+            arch = ck.get("arch")
+            if not arch:
+                for cand in ("dc_tts", "tacotron2", "forward_tacotron"):
+                    if cand in run_dir.name.lower():
+                        arch = cand
+                        break
+            if arch not in ("dc_tts", "tacotron2", "forward_tacotron"):
+                continue
             m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
             model = build_acoustic_model(arch, m_cfg).to(dev).eval()
             model.load_state_dict(ck["model"])
-            for spk_id, spk_tag, bw_id in [(0, "spk0_studio", 1), (1, "spk1_retro", 0)]:
-                mel = model.infer(p_t, speaker_id=spk_id, bw_id=bw_id)["mel"][0].cpu().numpy()
+            active_ids = resolve_active_speakers_from_ckpt(ck, spk_names)
+            slots = [int(single_speaker_id) if int(single_speaker_id) in active_ids else active_ids[0]] if speaker_mode == "single" else active_ids
+            for sid in slots:
+                sname = spk_names.get(sid, f"slot{sid}")
+                lbl = f"{run_dir.name}__spk{sid}_{sname}"
+                with torch.no_grad():
+                    mel = model.infer(p_t, speaker_id=sid, bw_id=1)["mel"][0].cpu().numpy()
                 wav = vocoder_bridge.decode(mel)
-                out_wav = out_dir / f"museum_{arch}_{spk_tag}.wav"
+                out_wav = out_dir / f"{lbl}.wav"
                 sf.write(str(out_wav), wav, m_cfg.sample_rate, subtype="PCM_16")
-                results.append((f"museum_{arch}_{spk_tag}", out_wav))
+                results.append((lbl, out_wav))
         except Exception as exc:
-            print(f"[Museum skip {arch}] {exc}")
+            print(f"[Museum skip {run_dir.name}] {exc}")
     return results
 
 
-def synth_piper_and_matcha(
+def synth_piper_matcha_legacy(
     raw_text: str,
     phoneme_ids: List[int],
     museum_runs_dir: Path,
     vocoder_bridge: ModularVocoderBridge,
     out_dir: Path,
+    single_speaker_id: int = 0,
+    device: str = "auto",
 ) -> List[Tuple[str, Path]]:
-    """Подхватывает обученные модели Piper (.onnx) и Matcha-TTS (.ckpt) из museum_runs/."""
+    """Динамически подхватывает все обученные папки Piper, Matcha-TTS и legacy_* из museum_runs/."""
     results: List[Tuple[str, Path]] = []
     if not museum_runs_dir.exists():
         return results
 
-    piper_dir = museum_runs_dir / "piper"
-    if piper_dir.exists():
-        onnx_cands = sorted(piper_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if onnx_cands:
-            try:
-                import wave
-                from piper import PiperVoice
-                voice = PiperVoice.load(str(onnx_cands[0]))
-                out_wav = out_dir / "piper_ru.wav"
-                with wave.open(str(out_wav), "wb") as wf:
-                    voice.synthesize(raw_text.replace("+", ""), wf)
-                results.append(("piper_ru", out_wav))
-            except Exception as exc:
-                print(f"[Piper skip] {exc}")
-
-    matcha_dir = museum_runs_dir / "matcha_tts"
-    if matcha_dir.exists():
-        ckpt_cands = sorted(matcha_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if ckpt_cands:
-            try:
-                import torch
-                from matcha.models.matcha_tts import MatchaTTS
-                dev = "cuda" if torch.cuda.is_available() else "cpu"
-                m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
-                seq = torch.tensor([phoneme_ids], dtype=torch.long, device=dev)
-                seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
-                with torch.no_grad():
-                    out = m.synthesise(seq, seq_len, n_timesteps=10, spks=torch.tensor([0], device=dev))
-                wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
-                out_wav = out_dir / "matcha_tts_ru.wav"
-                sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
-                results.append(("matcha_tts_ru", out_wav))
-            except Exception as exc:
-                print(f"[Matcha skip] {exc}")
+    for run_dir in sorted(p for p in museum_runs_dir.iterdir() if p.is_dir()):
+        dlow = run_dir.name.lower()
+        if "vocoder" in dlow:
+            continue
+        if dlow.startswith("piper"):
+            onnx_cands = sorted(run_dir.rglob("*.onnx"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if onnx_cands:
+                try:
+                    import wave
+                    from piper import PiperVoice
+                    voice = PiperVoice.load(str(onnx_cands[0]))
+                    out_wav = out_dir / f"{run_dir.name}.wav"
+                    with wave.open(str(out_wav), "wb") as wf:
+                        voice.synthesize(raw_text.replace("+", ""), wf)
+                    results.append((run_dir.name, out_wav))
+                except Exception as exc:
+                    print(f"[Piper skip {run_dir.name}] {exc}")
+        elif dlow.startswith("matcha"):
+            ckpt_cands = sorted(run_dir.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if ckpt_cands:
+                try:
+                    import torch
+                    from matcha.models.matcha_tts import MatchaTTS
+                    dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+                    m = MatchaTTS.load_from_checkpoint(str(ckpt_cands[0]), map_location=dev).eval()
+                    seq = torch.tensor([phoneme_ids], dtype=torch.long, device=dev)
+                    seq_len = torch.tensor([seq.size(1)], dtype=torch.long, device=dev)
+                    with torch.no_grad():
+                        out = m.synthesise(seq, seq_len, n_timesteps=10, spks=torch.tensor([single_speaker_id], device=dev))
+                    wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
+                    out_wav = out_dir / f"{run_dir.name}.wav"
+                    sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                    results.append((run_dir.name, out_wav))
+                except Exception as exc:
+                    print(f"[Matcha skip {run_dir.name}] {exc}")
+        elif dlow.startswith("legacy_"):
+            g_cands = sorted(list(run_dir.glob("G_*.pth")) + list(run_dir.glob("checkpoint_*")), key=lambda p: p.stat().st_mtime, reverse=True)
+            if g_cands:
+                try:
+                    base_repo = run_dir.name.split("__", 1)[0][len("legacy_"):]
+                    wav, sr, _, _ = _synth_legacy_checkpoint(f"legacy:{base_repo}", g_cands[0], phoneme_ids, single_speaker_id, vocoder_bridge, device=device)
+                    out_wav = out_dir / f"{run_dir.name}.wav"
+                    sf.write(str(out_wav), wav, sr, subtype="PCM_16")
+                    results.append((run_dir.name, out_wav))
+                except Exception as exc:
+                    print(f"[Legacy skip {run_dir.name}] {exc}")
     return results
 
 
@@ -250,7 +666,7 @@ def synth_coqui_museum(
     out_dir: Path,
     speaker_name: str = "auto",
 ) -> List[Tuple[str, Path]]:
-    """Ищет обученные чекпоинты Coqui в museum_runs/* и прогоняет через единый текст."""
+    """Ищет обученные чекпоинты Coqui в museum_runs/* (пропуская вокодеры) и синтезирует речь."""
     results: List[Tuple[str, Path]] = []
     if not museum_runs_dir.exists():
         return results
@@ -260,37 +676,30 @@ def synth_coqui_museum(
         return results
 
     for run_dir in sorted(museum_runs_dir.iterdir()):
-        if not run_dir.is_dir():
+        if not run_dir.is_dir() or "vocoder" in run_dir.name.lower() or run_dir.name.lower().startswith(("museum_", "legacy_", "piper", "matcha")):
             continue
         best_pth = None
         cfg_json = None
-        for sub in [run_dir, *sorted(run_dir.iterdir())]:
-            if sub.is_dir():
-                if (sub / "best_model.pth").exists() and (sub / "config.json").exists():
-                    best_pth = sub / "best_model.pth"
-                    cfg_json = sub / "config.json"
-                    break
-                if (sub / "checkpoint_latest.pth").exists() and (sub / "config.json").exists():
-                    best_pth = sub / "checkpoint_latest.pth"
-                    cfg_json = sub / "config.json"
+        for sub in [run_dir, *sorted(p for p in run_dir.iterdir() if p.is_dir())]:
+            if (sub / "best_model.pth").exists() and (sub / "config.json").exists():
+                best_pth, cfg_json = sub / "best_model.pth", sub / "config.json"
+                break
+            if (sub / "checkpoint_latest.pth").exists() and (sub / "config.json").exists():
+                best_pth, cfg_json = sub / "checkpoint_latest.pth", sub / "config.json"
         if not best_pth or not cfg_json:
             continue
         try:
             import torch
-            syn = Synthesizer(
-                tts_checkpoint=str(best_pth),
-                tts_config_path=str(cfg_json),
-                use_cuda=torch.cuda.is_available(),
-            )
-            spk_arg = None if speaker_name in ("", "auto") else speaker_name
+            syn = Synthesizer(tts_checkpoint=str(best_pth), tts_config_path=str(cfg_json), use_cuda=torch.cuda.is_available())
             sm = getattr(getattr(syn, "tts_model", None), "speaker_manager", None)
             avail = list(getattr(sm, "name_to_id", {}).keys()) if sm else []
-            if avail and (spk_arg is None or spk_arg not in avail):
-                spk_arg = avail[0]
-            wav = np.asarray(syn.tts(phoneme_text, speaker_name=spk_arg), dtype=np.float32)
-            out_wav = out_dir / f"coqui_{run_dir.name}_{spk_arg or 'single'}.wav"
-            sf.write(str(out_wav), wav, syn.output_sample_rate, subtype="PCM_16")
-            results.append((f"coqui_{run_dir.name}", out_wav))
+            targets = avail if (speaker_name == "all" and avail) else ([avail[0]] if (avail and speaker_name in ("", "auto")) else ([speaker_name] if avail else [None]))
+            for spk_arg in targets:
+                wav = np.asarray(syn.tts(phoneme_text, speaker_name=spk_arg), dtype=np.float32)
+                tag = f"coqui_{run_dir.name}" + (f"_{spk_arg}" if spk_arg else "")
+                out_wav = out_dir / f"{tag}.wav"
+                sf.write(str(out_wav), wav, syn.output_sample_rate, subtype="PCM_16")
+                results.append((tag, out_wav))
         except Exception as exc:
             print(f"[Coqui skip] {run_dir.name}: {exc}")
     return results
@@ -301,33 +710,62 @@ def compare_vocoders_on_mel(
     out_dir: Path,
     cfg: FrankensteinConfig,
     vocoder_onnx_list: List[Path],
+    drive_dir: Optional[Path] = None,
+    include_builtin: bool = True,
     device: str = "auto",
     bigvgan_repo: str = "nvidia/bigvgan_v2_22khz_80band_256x",
 ) -> List[Tuple[str, Path]]:
-    """Сравнивает несколько вокодеров на ОДНОЙ и той же мел-спектрограмме."""
+    """
+    Динамически сравнивает на ОДНОЙ и той же мел-спектрограмме:
+    1) все свои обученные вокодеры с Google Drive (`.onnx`, `museum_runs/vocoder_*/*.pt`, Coqui-вокодеры);
+    2) при `include_builtin=True` — эталонные встроенные вокодеры (`BigVGAN v2`, `Vocos`, `WaveGlow`, `WORLD`, `Griffin-Lim`).
+    """
     results: List[Tuple[str, Path]] = []
-    gl_wav = mel_to_wav_griffin_lim(mel_2d, cfg, n_iter=32)
-    gl_path = out_dir / "vocoder_cmp__griffin_lim.wav"
-    sf.write(str(gl_path), gl_wav, cfg.sample_rate, subtype="PCM_16")
-    results.append(("vocoder_cmp__griffin_lim", gl_path))
+    seen_onnx = set()
 
-    for mode, label in [("bigvgan_pt", "bigvgan_v2"), ("vocos_pt", "vocos_istft"), ("waveglow_pt", "waveglow_flow"), ("world", "world_retro")]:
-        try:
-            bridge = ModularVocoderBridge(cfg=cfg, mode=mode, bigvgan_repo=bigvgan_repo, device=device)
-            wav = bridge.decode(mel_2d)
-            out_wav = out_dir / f"vocoder_cmp__{label}.wav"
-            sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
-            results.append((f"vocoder_cmp__{label}", out_wav))
-        except Exception as exc:
-            print(f"[Vocoder skip {label}] {exc}")
+    if drive_dir and Path(drive_dir).exists():
+        for tv in discover_trained_vocoders(Path(drive_dir)):
+            lbl_clean = tv["label"].replace(":", "_").replace("/", "_")
+            try:
+                if tv["kind"] == "onnx":
+                    seen_onnx.add(str(Path(tv["path"]).resolve()))
+                    bridge = ModularVocoderBridge(onnx_path=str(tv["path"]), cfg=cfg, mode="onnx", device=device)
+                    wav = bridge.decode(mel_2d)
+                elif tv["kind"] == "museum_vocoder_pt":
+                    bridge = ModularVocoderBridge(cfg=cfg, mode="museum_vocoder_pt", museum_vocoder_ckpt=str(tv["path"]), device=device)
+                    wav = bridge.decode(mel_2d)
+                else:
+                    continue
+                out_wav = out_dir / f"vocoder_trained__{lbl_clean}.wav"
+                sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
+                results.append((f"vocoder_trained__{lbl_clean}", out_wav))
+            except Exception as exc:
+                print(f"[Trained vocoder skip {tv['label']}] {exc}")
 
     for vp in vocoder_onnx_list:
-        if vp.exists():
+        if vp.exists() and str(vp.resolve()) not in seen_onnx:
             bridge = ModularVocoderBridge(str(vp), cfg)
             wav = bridge.decode(mel_2d)
-            out_wav = out_dir / f"vocoder_cmp__{vp.stem}.wav"
+            out_wav = out_dir / f"vocoder_onnx__{vp.stem}.wav"
             sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
-            results.append((f"vocoder_cmp__{vp.stem}", out_wav))
+            results.append((f"vocoder_onnx__{vp.stem}", out_wav))
+
+    if include_builtin:
+        for mode, label in [("bigvgan_pt", "bigvgan_v2"), ("vocos_pt", "vocos_istft"), ("waveglow_pt", "waveglow_flow"), ("world", "world_retro")]:
+            try:
+                bridge = ModularVocoderBridge(cfg=cfg, mode=mode, bigvgan_repo=bigvgan_repo, device=device)
+                wav = bridge.decode(mel_2d)
+                out_wav = out_dir / f"vocoder_ref__{label}.wav"
+                sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
+                results.append((f"vocoder_ref__{label}", out_wav))
+            except Exception as exc:
+                print(f"[Vocoder skip {label}] {exc}")
+
+        gl_wav = mel_to_wav_griffin_lim(mel_2d, cfg, n_iter=32)
+        gl_path = out_dir / "vocoder_ref__griffin_lim.wav"
+        sf.write(str(gl_path), gl_wav, cfg.sample_rate, subtype="PCM_16")
+        results.append(("vocoder_ref__griffin_lim", gl_path))
+
     return results
 
 
@@ -342,10 +780,10 @@ def write_custom_html(text: str, stressed: str, items: List[Tuple[str, Path]], o
             f"<td>{img_tag}<audio controls src='{html.escape(rel)}'></audio></td></tr>"
         )
     doc = f"""<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>Синтез своего текста</title>
+<html lang="ru"><head><meta charset="utf-8"><title>Синтез и сравнение моделей</title>
 <style>
   body {{ background:#0f1117; color:#e6e8f0; font-family:system-ui,sans-serif; margin:20px; }}
-  table {{ border-collapse:collapse; width:100%; max-width:860px; }}
+  table {{ border-collapse:collapse; width:100%; max-width:920px; }}
   th, td {{ border:1px solid #2a2f3d; padding:10px; vertical-align:middle; }}
   th {{ background:#1b1f2a; text-align:left; }}
   audio {{ width:320px; display:block; margin-top:6px; }}
@@ -353,24 +791,9 @@ def write_custom_html(text: str, stressed: str, items: List[Tuple[str, Path]], o
 </style></head><body>
 <h3>Текст: {html.escape(text)}</h3>
 <p style="color:#8be9fd">Ударения и фонетика: {html.escape(stressed)}</p>
-<table><thead><tr><th>Движок / Вокодер</th><th>Спектр и звук</th></tr></thead>
+<table><thead><tr><th>Модель / Слот / Вокодер</th><th>Спектр и звук</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></body></html>"""
     out_html.write_text(doc, encoding="utf-8")
-
-
-def _load_active_speakers(speakers_json: Optional[str]) -> Optional[List[Tuple[int, str, int]]]:
-    if not speakers_json:
-        return None
-    p = Path(speakers_json)
-    if not p.exists():
-        return None
-    data = json.loads(p.read_text(encoding="utf-8"))
-    out = []
-    if isinstance(data, dict):
-        for name, info in data.items():
-            if isinstance(info, dict) and "speaker_id" in info:
-                out.append((int(info["speaker_id"]), str(name), int(info.get("bw_id", 1))))
-    return sorted(out) or None
 
 
 def run_once(args, raw_text: str):
@@ -379,48 +802,80 @@ def run_once(args, raw_text: str):
     stressed = maybe_auto_stress(raw_text)
     phon_str, pids, _ = text_to_phonemes_and_ids(stressed)
 
+    drive_p = Path(args.drive_dir) if args.drive_dir else None
     cfg = FrankensteinConfig()
-    voc_bridge = ModularVocoderBridge(
-        onnx_path=args.vocoder_onnx[0] if args.vocoder_onnx else None,
-        cfg=cfg,
-        mode=args.vocoder_mode,
-        hifigan_ckpt=args.hifigan_ckpt or None,
-        hifigan_config=args.hifigan_config or None,
-        vocos_ckpt=args.vocos_ckpt or None,
-        vocos_config=args.vocos_config or None,
-        bigvgan_repo=args.bigvgan_repo,
+    voc_bridge = build_smart_vocoder_bridge(
+        drive_p,
+        cfg,
+        vocoder_mode=args.vocoder_mode,
+        vocoder_source=args.hifigan_ckpt or args.vocos_ckpt or (args.vocoder_onnx[0] if args.vocoder_onnx else ""),
+        vocoder_config=args.hifigan_config or args.vocos_config or "",
         device=args.device,
     )
-    active_spks = _load_active_speakers(args.speakers_json)
+    spk_names = _load_speakers_json_map(args.speakers_json)
+
+    extra_fts: List[Path] = []
+    if args.include_finetunes and drive_p and drive_p.exists():
+        for m in discover_all_models(drive_p, include_onnx=False):
+            if m.get("engine") == "frankenstein_finetune":
+                extra_fts.append(Path(m["path"]))
 
     all_items: List[Tuple[str, Path]] = []
-    fr_items, fr_mel = synth_frankenstein_variants(
-        stressed,
-        Path(args.frankenstein_ckpt) if args.frankenstein_ckpt else None,
-        Path(args.frankenstein_onnx) if args.frankenstein_onnx else None,
-        Path(args.vocoder_onnx[0]) if args.vocoder_onnx else None,
-        out_dir,
-        device=args.device,
-        vocoder_bridge=voc_bridge,
-        speaker_weighting=args.speaker_weighting,
-        active_speakers=active_spks,
-    )
-    all_items.extend(fr_items)
+    fr_mel: Optional[np.ndarray] = None
 
-    if args.museum_runs:
-        all_items.extend(
-            synth_museum_engines(stressed, Path(args.museum_runs), voc_bridge, out_dir, device=args.device)
+    if not args.vocoders_only:
+        fr_items, fr_mel = synth_frankenstein_variants(
+            stressed,
+            Path(args.frankenstein_ckpt) if args.frankenstein_ckpt else None,
+            Path(args.frankenstein_onnx) if args.frankenstein_onnx else None,
+            Path(args.vocoder_onnx[0]) if args.vocoder_onnx else None,
+            out_dir,
+            device=args.device,
+            vocoder_bridge=voc_bridge,
+            speaker_weighting=args.speaker_weighting,
+            spk_names=spk_names,
+            speaker_mode=args.speaker_mode,
+            single_speaker_id=args.speaker_id,
+            extra_ckpts=extra_fts,
         )
-        all_items.extend(
-            synth_piper_and_matcha(raw_text, pids, Path(args.museum_runs), voc_bridge, out_dir)
-        )
-        all_items.extend(
-            synth_coqui_museum(phon_str, Path(args.museum_runs), out_dir, speaker_name=args.coqui_speaker)
-        )
+        all_items.extend(fr_items)
 
-    if fr_mel is not None and args.compare_vocoders:
+        m_root = Path(args.museum_runs) if args.museum_runs else (drive_p / "museum_runs" if drive_p else None)
+        if m_root and m_root.exists() and args.compare_engines:
+            all_items.extend(
+                synth_museum_engines(
+                    stressed, m_root, voc_bridge, out_dir,
+                    device=args.device, speaker_mode=args.speaker_mode,
+                    single_speaker_id=args.speaker_id, spk_names=spk_names,
+                )
+            )
+            all_items.extend(
+                synth_piper_matcha_legacy(
+                    raw_text, pids, m_root, voc_bridge, out_dir,
+                    single_speaker_id=args.speaker_id, device=args.device,
+                )
+            )
+            all_items.extend(
+                synth_coqui_museum(phon_str, m_root, out_dir, speaker_name="all" if args.speaker_mode != "single" else args.coqui_speaker)
+            )
+    else:
+        # Нужно только сравнить вокодеры на меле одного выбранного движка/слота
+        res_one = synth_single_universal(
+            raw_text, drive_p or Path("."), engine_target="auto",
+            model_select=args.frankenstein_ckpt or "auto",
+            speaker_id=args.speaker_id, vocoder_mode="griffin_lim", device=args.device,
+        )
+        fr_mel = res_one["pred_mel"] if res_one["pred_mel"] is not None else res_one["wav_mel"]
+
+    if fr_mel is not None and (args.compare_vocoders or args.vocoders_only):
         v_paths = [Path(p) for p in (args.vocoder_onnx or [])]
-        all_items.extend(compare_vocoders_on_mel(fr_mel, out_dir, cfg, v_paths, device=args.device, bigvgan_repo=args.bigvgan_repo))
+        all_items.extend(
+            compare_vocoders_on_mel(
+                fr_mel, out_dir, cfg, v_paths, drive_dir=drive_p,
+                include_builtin=not args.only_trained_vocoders,
+                device=args.device, bigvgan_repo=args.bigvgan_repo,
+            )
+        )
 
     if all_items:
         html_path = out_dir / "custom_compare.html"
@@ -431,41 +886,49 @@ def run_once(args, raw_text: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Озвучка своего текста всеми обученными движками + локальный CLI")
+    ap = argparse.ArgumentParser(description="Универсальная озвучка и динамическое сравнение голосов, движков и вокодеров")
     ap.add_argument("--text", default=None, help="Своя фраза (можно ставить + перед ударной гласной)")
-    ap.add_argument("--interactive", action="store_true", help="Интерактивный ввод фраз в терминале на локальном ПК")
-    ap.add_argument("--frankenstein-ckpt", default=None, help="Путь к latest.pt Франкенштейна (Colab/GPU)")
+    ap.add_argument("--interactive", action="store_true", help="Интерактивный ввод фраз в терминале на ПК")
+    ap.add_argument("--drive-dir", default="", help="Корень папки проекта на Google Drive для автопоиска моделей и вокодеров")
+    ap.add_argument("--frankenstein-ckpt", default=None, help="Путь к .pt чекпоинту Франкенштейна")
     ap.add_argument("--frankenstein-onnx", default=None, help="Путь к frankenstein_acoustic.onnx (локальный CPU)")
-    ap.add_argument("--speaker-weighting", default="", help="Взвешивание спикеров: '0:0.5 1:0.5' или '1:1.25 0:-0.25'")
-    ap.add_argument("--speakers-json", default="", help="Путь к speakers.json из dataset_pack.tar для прогона всех спикеров")
-    ap.add_argument("--museum-runs", default=None, help="Папка с чекпоинтами Coqui и музея museum_runs")
-    ap.add_argument("--coqui-speaker", default="auto", help="Имя спикера для чекпоинтов Coqui (auto = первый доступный)")
-    ap.add_argument("--vocoder-mode", default="auto", choices=["auto", "bigvgan_pt", "vocos_pt", "waveglow_pt", "world", "griffin_lim", "onnx", "hifigan_pt"])
-    ap.add_argument("--vocoder-onnx", nargs="*", default=[], help="Один или несколько .onnx вокодеров (HiFi-GAN/Vocos)")
-    ap.add_argument("--bigvgan-repo", default="nvidia/bigvgan_v2_22khz_80band_256x", help="HuggingFace ID или путь BigVGAN v2")
-    ap.add_argument("--hifigan-ckpt", default="", help="Чекпоинт PyTorch HiFi-GAN (путь, URL или Google Drive ID)")
-    ap.add_argument("--hifigan-config", default="", help="config.json для PyTorch HiFi-GAN")
-    ap.add_argument("--vocos-ckpt", default="", help="Чекпоинт/репо PyTorch Vocos")
-    ap.add_argument("--vocos-config", default="", help="YAML-конфиг для локального PyTorch Vocos")
-    ap.add_argument("--compare-vocoders", action="store_true", help="Прогнать мел Франкенштейна через все вокодеры")
-    ap.add_argument("--out-dir", default="custom_eval_out", help="Куда сохранять .wav и custom_compare.html")
-    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    ap.add_argument("--speaker-mode", default="all", choices=["all", "single", "all_plus_morph"], help="Прогнать все обученные слоты или один выбранный")
+    ap.add_argument("--speaker-id", type=int, default=0, help="Номер слота для режима --speaker-mode single")
+    ap.add_argument("--include-finetunes", action="store_true", help="Подхватить все дообученные finetune_*.pt модели с Диска")
+    ap.add_argument("--speaker-weighting", default="", help="Взвешивание спикеров: '0:0.5 3:0.5'")
+    ap.add_argument("--speakers-json", default="", help="Путь к speakers.json (опционально, для красивых подписей слотов)")
+    ap.add_argument("--museum-runs", default=None, help="Папка museum_runs с другими обученными движками")
+    ap.add_argument("--compare-engines", action="store_true", default=True, help="Включить все обученные движки из museum_runs")
+    ap.add_argument("--no-compare-engines", dest="compare_engines", action="store_false")
+    ap.add_argument("--coqui-speaker", default="auto", help="Спикер для Coqui")
+    ap.add_argument("--vocoder-mode", default="bigvgan_pt", choices=["auto", "trained_auto", "auto_with_bigvgan", "bigvgan_pt", "vocos_pt", "waveglow_pt", "world", "griffin_lim", "onnx", "hifigan_pt", "museum_vocoder_pt"])
+    ap.add_argument("--vocoder-onnx", nargs="*", default=[], help="Дополнительные .onnx вокодеры")
+    ap.add_argument("--bigvgan-repo", default="nvidia/bigvgan_v2_22khz_80band_256x")
+    ap.add_argument("--hifigan-ckpt", default="")
+    ap.add_argument("--hifigan-config", default="")
+    ap.add_argument("--vocos-ckpt", default="")
+    ap.add_argument("--vocos-config", default="")
+    ap.add_argument("--compare-vocoders", action="store_true", help="Прогнать мел через все обученные и эталонные вокодеры")
+    ap.add_argument("--vocoders-only", action="store_true", help="Сравнить только вокодеры на одной мел-спектрограмме")
+    ap.add_argument("--only-trained-vocoders", action="store_true", help="Сравнивать только свои обученные вокодеры без встроенных")
+    ap.add_argument("--out-dir", default="eval_outputs/custom_phrase")
+    ap.add_argument("--device", default="auto")
     args = ap.parse_args()
 
-    if args.interactive:
-        print("Локальный стенд (введи фразу и жми Enter; пустая строка или exit — выход):")
+    if args.text:
+        run_once(args, args.text)
+        return
+
+    if args.interactive or not args.text:
+        print("=== Интерактивный синтез (введи пустую строку или q для выхода) ===")
         while True:
             try:
-                line = input("\nТекст> ").strip()
+                line = input("\nФраза по-русски > ").strip()
             except (EOFError, KeyboardInterrupt):
                 break
-            if not line or line.lower() in {"exit", "quit", "q"}:
+            if not line or line.lower() in ("q", "quit", "exit"):
                 break
             run_once(args, line)
-    elif args.text:
-        run_once(args, args.text)
-    else:
-        ap.error("Укажи --text \"...\" или --interactive")
 
 
 if __name__ == "__main__":

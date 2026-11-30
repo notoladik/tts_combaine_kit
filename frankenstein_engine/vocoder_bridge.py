@@ -175,6 +175,7 @@ class ModularVocoderBridge:
         hifigan_repo_dir: Optional[str] = None,
         vocos_ckpt: Optional[str] = None,
         vocos_config: Optional[str] = None,
+        museum_vocoder_ckpt: Optional[str] = None,
         bigvgan_repo: str = "nvidia/bigvgan_v2_22khz_80band_256x",
         device: str = "auto",
     ):
@@ -195,7 +196,11 @@ class ModularVocoderBridge:
             self.pt_kind = "onnx"
             return
 
-        if mode == "bigvgan_pt":
+        if mode == "museum_vocoder_pt" and museum_vocoder_ckpt:
+            self._load_museum_vocoder_pt(museum_vocoder_ckpt, device)
+        elif mode == "auto" and museum_vocoder_ckpt and Path(museum_vocoder_ckpt).exists():
+            self._load_museum_vocoder_pt(museum_vocoder_ckpt, device)
+        elif mode == "bigvgan_pt":
             self._load_bigvgan_pt(bigvgan_repo, device)
         elif mode == "hifigan_pt" and hifigan_ckpt:
             self._load_hifigan_pt(hifigan_ckpt, hifigan_config, hifigan_repo_dir, device)
@@ -344,6 +349,28 @@ class ModularVocoderBridge:
         self.pt_kind = "waveglow_pt"
         self.pt_device = dev
 
+    def _load_museum_vocoder_pt(self, ckpt_source: str, device: str):
+        import torch
+        from museum_engines.gan_vocoders import build_vocoder_generator
+
+        cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
+        ckpt_p = resolve_remote_or_local_file(ckpt_source, cache_dir, "museum_vocoder.pt")
+        dev = self._pick_device(device)
+        ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+        arch = ck.get("arch")
+        if not arch:
+            parent_name = ckpt_p.parent.name.lower()
+            for cand in ("hifigan_v1", "hifigan_v2", "istftnet", "waveglow", "vocos", "melgan", "pwg"):
+                if cand in parent_name:
+                    arch = cand
+                    break
+            arch = arch or "vocos"
+        gen = build_vocoder_generator(arch, n_mels=self.cfg.n_mels).to(dev).eval()
+        gen.load_state_dict(ck.get("gen", ck.get("model", ck)))
+        self.pt_model = gen
+        self.pt_kind = f"museum_vocoder:{arch}"
+        self.pt_device = dev
+
     def _convert_mel_fmax_to_8k(self, log_mel_2d: np.ndarray) -> np.ndarray:
         """Пересчитывает наш канонический лог-мел [80, T] (fmax=11025 Гц) в сетку fmax=8000 Гц для WaveGlow и классического HiFi-GAN."""
         if self.cfg.fmax <= 8200.0:
@@ -399,7 +426,7 @@ class ModularVocoderBridge:
                     wav = self.pt_model(mel_t).squeeze().cpu().numpy()
                 else:
                     mel_t = torch.from_numpy(log_mel_2d[None, :, :].astype(np.float32)).to(self.pt_device)
-                    if self.pt_kind == "bigvgan_pt":
+                    if self.pt_kind == "bigvgan_pt" or str(self.pt_kind).startswith("museum_vocoder:"):
                         wav = self.pt_model(mel_t).squeeze().cpu().numpy()
                     else:
                         wav = self.pt_model.decode(mel_t).squeeze().cpu().numpy()
@@ -412,3 +439,43 @@ class ModularVocoderBridge:
             return mel_to_wav_world(log_mel_2d, self.cfg)
 
         return mel_to_wav_griffin_lim(log_mel_2d, self.cfg)
+
+
+def discover_trained_vocoders(drive_dir: Path):
+    """
+    Динамически находит все обученные вокодеры на Диске:
+    - `.onnx` в `DRIVE_DIR/vocoders/` и `DRIVE_DIR/museum_runs/`
+    - PyTorch чекпоинты `museum_runs/vocoder_*/(best_val.pt|latest.pt)`
+    - Coqui вокодеры `museum_runs/vocoder_*/**/best_model.pth`
+    """
+    drive_dir = Path(drive_dir)
+    found = []
+    seen_paths = set()
+
+    for onnx_p in sorted((drive_dir / "vocoders").glob("*.onnx")) if (drive_dir / "vocoders").exists() else []:
+        rp = str(onnx_p.resolve())
+        if rp not in seen_paths:
+            seen_paths.add(rp)
+            found.append({"kind": "onnx", "label": f"onnx:{onnx_p.stem}", "path": onnx_p})
+
+    m_root = drive_dir / "museum_runs"
+    if m_root.exists():
+        for vdir in sorted(p for p in m_root.iterdir() if p.is_dir() and "vocoder" in p.name.lower()):
+            for onnx_p in sorted(vdir.glob("*.onnx")):
+                rp = str(onnx_p.resolve())
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    found.append({"kind": "onnx", "label": f"onnx:{vdir.name}/{onnx_p.stem}", "path": onnx_p})
+            pt_cand = (vdir / "best_val.pt") if (vdir / "best_val.pt").exists() else (vdir / "latest.pt")
+            if pt_cand.exists():
+                found.append({"kind": "museum_vocoder_pt", "label": f"pt:{vdir.name}", "path": pt_cand})
+            for sub in [vdir, *sorted(p for p in vdir.iterdir() if p.is_dir())]:
+                if (sub / "best_model.pth").exists() and (sub / "config.json").exists():
+                    found.append({
+                        "kind": "coqui_vocoder",
+                        "label": f"coqui_voc:{vdir.name}",
+                        "path": sub / "best_model.pth",
+                        "config": sub / "config.json",
+                    })
+                    break
+    return found
