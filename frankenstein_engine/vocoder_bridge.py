@@ -90,7 +90,7 @@ def resolve_remote_or_local_file(
     local_bundle: Optional[Path] = None
     for lp in local_cands:
         if lp.is_file():
-            if zipfile.is_zipfile(lp) or tarfile.is_tarfile(lp):
+            if lp.suffix.lower() not in (".pt", ".pth", ".ckpt", ".onnx", ".safetensors", ".bin") and (zipfile.is_zipfile(lp) or tarfile.is_tarfile(lp)):
                 local_bundle = lp
                 break
             return lp

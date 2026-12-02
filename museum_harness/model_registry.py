@@ -263,7 +263,13 @@ def resolve_checkpoint_smart(
         for cand_p in (p_ckpt, drive_dir / "checkpoints" / p_ckpt.name if p_ckpt.name else Path("")):
             if cand_p and cand_p.is_file():
                 best_sib = cand_p.with_name("best_val.pt")
-                chosen_p = best_sib if (cand_p.name == "latest.pt" and best_sib.is_file()) else cand_p
+                ft_best_sib = cand_p.with_name(f"{cand_p.stem}_best_val.pt")
+                if cand_p.name == "latest.pt" and best_sib.is_file():
+                    chosen_p = best_sib
+                elif cand_p.name.startswith("finetune_") and not cand_p.stem.endswith("_best_val") and ft_best_sib.is_file():
+                    chosen_p = ft_best_sib
+                else:
+                    chosen_p = cand_p
                 return chosen_p, inspect_pt_light(chosen_p)
         if r_dir and r_dir.is_dir():
             for cand in ("best_val.pt", "latest.pt", "best_model.pth"):
@@ -307,10 +313,16 @@ def resolve_checkpoint_smart(
 
     if filtered:
         chosen = filtered[0]
-        if ms.lower().startswith("auto") and str(chosen["name"]).endswith("latest.pt"):
-            best_sibling = Path(chosen["path"]).with_name("best_val.pt")
-            if best_sibling.is_file():
-                chosen = inspect_pt_light(best_sibling)
+        if ms.lower().startswith("auto"):
+            c_path = Path(chosen["path"])
+            if str(chosen["name"]).endswith("latest.pt"):
+                best_sibling = c_path.with_name("best_val.pt")
+                if best_sibling.is_file():
+                    chosen = inspect_pt_light(best_sibling)
+            elif c_path.name.startswith("finetune_") and not c_path.stem.endswith("_best_val"):
+                ft_best = c_path.with_name(f"{c_path.stem}_best_val.pt")
+                if ft_best.is_file():
+                    chosen = inspect_pt_light(ft_best)
         return Path(chosen["path"]), chosen
 
     if not ac_key and all_models:

@@ -12,6 +12,7 @@ finetune_new_voice.py — Автоматическое дообучение но
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -115,6 +116,8 @@ def _scan_existing_finetunes(ckpt_dir: Path) -> List[Tuple[Path, int, str, int]]
     if not ckpt_dir.exists():
         return found
     for pt in sorted(ckpt_dir.glob("finetune_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True):
+        if re.search(r"(_best_val|_step_\d+)$", pt.stem):
+            continue
         slot_guess = None
         m = re.search(r"spk_?(\d+)", pt.stem)
         if m:
@@ -211,7 +214,11 @@ def main():
                     break
 
     if resume_pt is not None:
-        ckpt_path = resume_pt
+        best_resume_cand = resume_pt.with_name(f"{resume_pt.stem}_best_val.pt")
+        if args.start_from == "best_val" and best_resume_cand.is_file():
+            ckpt_path = best_resume_cand
+        else:
+            ckpt_path = resume_pt
         resuming = True
     else:
         ckpt_path = _resolve_base_ckpt(args.base_ckpt, ckpt_dir, drive_dir)
@@ -291,6 +298,23 @@ def main():
         r["prosody_id"] = target_slot
         r["bw_id"] = 1
 
+    # Детерминированное разбиение на train / val для честного отлова овертрена (*_best_val.pt)
+    val_ds = None
+    if len(ds.rows) >= 12:
+        val_count = min(max(3, int(round(len(ds.rows) * 0.08))), 20)
+        step_pick = max(2, len(ds.rows) // val_count)
+        val_indices = set(range(step_pick - 1, len(ds.rows), step_pick)[:val_count])
+        train_rows = [r for i, r in enumerate(ds.rows) if i not in val_indices]
+        val_rows = [r for i, r in enumerate(ds.rows) if i in val_indices]
+        if train_rows and val_rows:
+            val_ds = copy.copy(ds)
+            val_ds.rows = val_rows
+            ds.rows = train_rows
+            print(f"[VAL SPLIT] Для автоотлова перетрена отложено {len(val_rows)} фраз из {len(train_rows) + len(val_rows)}.")
+
+    best_p = out_p.with_name(f"{out_p.stem}_best_val.pt")
+    best_val_loss = float(ckpt.get("best_val_loss", float("inf"))) if resuming else float("inf")
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -318,8 +342,8 @@ def main():
         extra={"donor_speaker_id": donor_slot, "median_f0_hz": round(median_f0, 1)},
     )
 
-    def _save():
-        out_p.parent.mkdir(parents=True, exist_ok=True)
+    def _write_pt(dest_path: Path, include_optimizer: bool = True):
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "step": step,
             "engine": "frankenstein_finetune",
@@ -328,30 +352,44 @@ def main():
             "finetune_speaker_id": target_slot,
             "donor_speaker_id": donor_slot,
             "active_speakers": active_now,
+            "best_val_loss": best_val_loss,
             "config": asdict(model.cfg),
             "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
         }
+        if include_optimizer:
+            payload["optimizer"] = optimizer.state_dict()
         fd, local_tmp = tempfile.mkstemp(suffix=".pt.tmp")
         os.close(fd)
         try:
             torch.save(payload, local_tmp)
-            shutil.copyfile(local_tmp, str(out_p))
-            with open(out_p, "rb+") as fh:
+            shutil.copyfile(local_tmp, str(dest_path))
+            with open(dest_path, "rb+") as fh:
                 os.fsync(fh.fileno())
         finally:
             Path(local_tmp).unlink(missing_ok=True)
+
+    def _save(save_step_copy: bool = True):
+        _write_pt(out_p, include_optimizer=True)
+        if save_step_copy and step > 0:
+            step_p = out_p.with_name(f"{out_p.stem}_step_{step:06d}.pt")
+            _write_pt(step_p, include_optimizer=False)
+        primary_ref = best_p if best_p.is_file() else out_p
         register_active_run(
             drive_dir=drive_dir,
             engine="frankenstein_finetune",
             model_name=model_name,
             run_dir=out_p.parent,
-            primary_ckpt=out_p,
+            primary_ckpt=primary_ref,
             speaker_id=target_slot,
-            extra={"step": step, "donor_speaker_id": donor_slot},
+            extra={"step": step, "donor_speaker_id": donor_slot, "best_val_loss": None if best_val_loss == float("inf") else round(best_val_loss, 4)},
         )
 
     loader = DataLoader(ds, batch_size=min(args.batch_size, max(1, len(ds))), shuffle=True, collate_fn=collate_tts_batch)
+    val_loader = (
+        DataLoader(val_ds, batch_size=min(args.batch_size, max(1, len(val_ds))), shuffle=False, collate_fn=collate_tts_batch)
+        if val_ds is not None
+        else None
+    )
     while step < args.steps:
         for batch in loader:
             if step >= args.steps:
@@ -388,6 +426,35 @@ def main():
                     tb_writer=tb,
                     tb_tag="finetune/mel_and_attn",
                 )
+                if val_loader is not None:
+                    model.eval()
+                    val_losses = []
+                    with torch.no_grad():
+                        for vb in val_loader:
+                            vb = {k: v.to(device) for k, v in vb.items()}
+                            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                                v_out = model.forward_train(**vb, use_flow=True)
+                            val_losses.append(float(v_out["loss"]))
+                    model.train()
+                    if val_losses:
+                        cur_val = float(np.mean(val_losses))
+                        is_best = cur_val < best_val_loss
+                        if is_best:
+                            best_val_loss = cur_val
+                            _write_pt(best_p, include_optimizer=True)
+                            register_active_run(
+                                drive_dir=drive_dir,
+                                engine="frankenstein_finetune",
+                                model_name=model_name,
+                                run_dir=out_p.parent,
+                                primary_ckpt=best_p,
+                                speaker_id=target_slot,
+                                extra={"step": step, "donor_speaker_id": donor_slot, "best_val_loss": round(best_val_loss, 4)},
+                            )
+                        mark = " [NEW BEST -> _best_val.pt]" if is_best else ""
+                        print(f"[finetune VAL \"{model_name}\" spk=#{target_slot} | шаг {step:05d}] val_loss={cur_val:.4f} (best={best_val_loss:.4f}){mark}")
+                        if tb:
+                            tb.add_scalar("finetune/val_loss", cur_val, step)
                 if tb:
                     try:
                         wav_p = mel_to_wav_griffin_lim(pred_mel_np, model.cfg, n_iter=24)
@@ -395,9 +462,9 @@ def main():
                     except Exception:
                         pass
             if step % args.save_every == 0:
-                _save()
+                _save(save_step_copy=True)
 
-    _save()
+    _save(save_step_copy=False)
     if tb:
         tb.close()
     print(f"[ГОТОВО] Голос \"{model_name}\" записан в слот #{target_slot} -> {out_p}")
