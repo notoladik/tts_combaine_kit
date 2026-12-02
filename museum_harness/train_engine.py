@@ -398,9 +398,12 @@ def run_modern_standalone(target: str, args):
 
     if target == "piper":
         try:
-            _run([sys.executable, "-m", "pip", "install", "-q", "-e", f"{repo_dir}[train]"])
+            _run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"])
         except Exception:
-            _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
+            try:
+                _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", str(repo_dir)])
+            except Exception:
+                _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)])
         build_sh = repo_dir / "build_monotonic_align.sh"
         if build_sh.exists() and os.name == "posix":
             subprocess.run(["bash", str(build_sh)], cwd=str(repo_dir), check=False)
@@ -439,7 +442,15 @@ def run_modern_standalone(target: str, args):
         _run(cmd, cwd=repo_dir)
 
     elif target == "matcha_tts":
-        _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
+        subprocess.run([
+            sys.executable, "-m", "pip", "install", "-q",
+            "cython", "hydra-core", "lightning", "conformer", "diffusers",
+            "einops", "gdown", "phonemizer", "Unidecode", "inflect", "rootutils",
+        ], check=False)
+        try:
+            _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", str(repo_dir)])
+        except Exception:
+            _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)])
         import numpy as np
         mel_files = list((ds_root / "wavs").glob("*.mel.npy"))[:200]
         if mel_files:
