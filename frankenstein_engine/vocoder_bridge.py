@@ -81,63 +81,70 @@ def resolve_remote_or_local_file(
             dd / "museum_runs" / src,
             dd / "vocoders" / src,
         ])
-    for lp in local_cands:
-        if lp.is_file():
-            return lp
-        if lp.is_dir():
-            found = _extract_model_from_bundle(lp)
-            if found is not None:
-                return found
-
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     src_hash = hashlib.md5(src.encode("utf-8")).hexdigest()[:10]
     def_p = Path(default_name)
     target = cache_dir / f"{def_p.stem}_{src_hash}{def_p.suffix}"
 
-    if "drive.google.com/drive/folders" in src:
-        folder_dir = cache_dir / f"gdrive_folder_{src_hash}"
-        if not folder_dir.exists() or not any(folder_dir.iterdir()):
-            import gdown
-            folder_dir.mkdir(parents=True, exist_ok=True)
-            gdown.download_folder(src, output=str(folder_dir), quiet=False, use_cookies=False)
-        found = _extract_model_from_bundle(folder_dir)
-        if found is None:
-            raise FileNotFoundError(f"В папке Google Drive не найдено файлов модели (.pt/.pth/.ckpt/.onnx): {src}")
-        return found
+    local_bundle: Optional[Path] = None
+    for lp in local_cands:
+        if lp.is_file():
+            if zipfile.is_zipfile(lp) or tarfile.is_tarfile(lp):
+                local_bundle = lp
+                break
+            return lp
+        if lp.is_dir():
+            found = _extract_model_from_bundle(lp)
+            if found is not None:
+                return found
 
-    if not (target.exists() and target.stat().st_size > 1024):
-        if src.startswith(("http://", "https://")):
-            if "drive.google.com" in src or "docs.google.com" in src:
+    if local_bundle is not None:
+        target = local_bundle
+    else:
+        if "drive.google.com/drive/folders" in src:
+            folder_dir = cache_dir / f"gdrive_folder_{src_hash}"
+            if not folder_dir.exists() or not any(folder_dir.iterdir()):
                 import gdown
-                out = gdown.download(src, str(target), fuzzy=True, quiet=False)
+                folder_dir.mkdir(parents=True, exist_ok=True)
+                gdown.download_folder(src, output=str(folder_dir), quiet=False, use_cookies=False)
+            found = _extract_model_from_bundle(folder_dir)
+            if found is None:
+                raise FileNotFoundError(f"В папке Google Drive не найдено файлов модели (.pt/.pth/.ckpt/.onnx): {src}")
+            return found
+
+        if not (target.exists() and target.stat().st_size > 1024):
+            if src.startswith(("http://", "https://")):
+                if "drive.google.com" in src or "docs.google.com" in src:
+                    import gdown
+                    out = gdown.download(src, str(target), fuzzy=True, quiet=False)
+                    if not out or not target.exists():
+                        raise FileNotFoundError(
+                            f"Не удалось скачать файл с Google Drive ({src}). Проверь, что доступ открыт по ссылке!"
+                        )
+                else:
+                    req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        with open(target, "wb") as f_out:
+                            shutil.copyfileobj(resp, f_out, length=1024 * 1024)
+            else:
+                import gdown
+                out = gdown.download(f"https://drive.google.com/uc?id={src}", str(target), fuzzy=True, quiet=False)
                 if not out or not target.exists():
                     raise FileNotFoundError(
-                        f"Не удалось скачать файл с Google Drive ({src}). Проверь, что доступ открыт по ссылке!"
+                        f"Не удалось скачать файл по Google Drive ID '{src}'. Проверь ID и доступ по ссылке!"
                     )
-            else:
-                req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    with open(target, "wb") as f_out:
-                        shutil.copyfileobj(resp, f_out, length=1024 * 1024)
-        else:
-            import gdown
-            out = gdown.download(f"https://drive.google.com/uc?id={src}", str(target), fuzzy=True, quiet=False)
-            if not out or not target.exists():
-                raise FileNotFoundError(
-                    f"Не удалось скачать файл по Google Drive ID '{src}'. Проверь ID и доступ по ссылке!"
-                )
 
-    if not target.exists() or target.stat().st_size == 0:
-        raise FileNotFoundError(f"Не удалось получить файл модели: {source}")
+        if not target.exists() or target.stat().st_size == 0:
+            raise FileNotFoundError(f"Не удалось получить файл модели: {source}")
 
-    # Проверка на HTML-страницу ошибки вместо бинарника
-    head = target.read_bytes()[:256].lstrip().lower()
-    if head.startswith((b"<!doctype html", b"<html")):
-        target.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Вместо файла модели скачалась HTML-страница ({source}). На Google Drive открой доступ 'Все, у кого есть ссылка'!"
-        )
+        # Проверка на HTML-страницу ошибки вместо бинарника
+        head = target.read_bytes()[:256].lstrip().lower()
+        if head.startswith((b"<!doctype html", b"<html")):
+            target.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Вместо файла модели скачалась HTML-страница ({source}). На Google Drive открой доступ 'Все, у кого есть ссылка'!"
+            )
 
     # Поддержка .zip / .tar архивов с моделью + config.json
     if zipfile.is_zipfile(target):
