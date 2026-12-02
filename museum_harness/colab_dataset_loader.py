@@ -241,6 +241,7 @@ def prepare_colab_dataset(
     upload_dir: Optional[Path] = None,
     autofix_audio: bool = True,
     auto_stress: bool = True,
+    reset_on_change: bool = True,
 ):
     ds_dir.mkdir(parents=True, exist_ok=True)
     local_root = ds_dir.parent
@@ -248,7 +249,8 @@ def prepare_colab_dataset(
     sources: List[str] = []
     for item in [x.strip() for x in (extra_datasets or "").split(",") if x.strip()]:
         if item.startswith("/"):
-            sources.extend(sorted(glob.glob(item)))
+            matched = sorted(glob.glob(item))
+            sources.extend(matched if matched else [item])
         else:
             sources.append(item)
 
@@ -256,6 +258,33 @@ def prepare_colab_dataset(
         for p in sorted(upload_dir.iterdir(), key=lambda x: x.name):
             if not p.name.startswith("."):
                 sources.append(str(p))
+
+    state_sig = {
+        "unpack_tar": bool(unpack_tar and tar_path is not None and tar_path.exists()),
+        "tar_mtime": int(tar_path.stat().st_mtime) if (unpack_tar and tar_path is not None and tar_path.exists()) else 0,
+        "sources": [
+            f"{s}:{int(Path(s).stat().st_mtime)}:{Path(s).stat().st_size}" if Path(s).exists() else s
+            for s in sources
+        ],
+    }
+    state_file = ds_dir / ".dataset_state.json"
+    if reset_on_change and state_file.exists():
+        try:
+            prev_sig = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            prev_sig = None
+        if prev_sig == state_sig and (ds_dir / "train_manifest.jsonl").exists():
+            print("[CACHE] Состав датасетов не изменился — используем уже подготовленный набор.")
+            return
+        if prev_sig != state_sig:
+            print("[RESET] Состав датасетов изменился — очищаем старые данные перед загрузкой нового набора...")
+            shutil.rmtree(ds_dir, ignore_errors=True)
+            ds_dir.mkdir(parents=True, exist_ok=True)
+    elif reset_on_change and (ds_dir / "speakers.json").exists() and not state_file.exists():
+        # Если в папке остались старые данные от предыдущего запуска без state-файла, очищаем при смене источников
+        print("[RESET] Очищаем предыдущий датасет перед загрузкой нового...")
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        ds_dir.mkdir(parents=True, exist_ok=True)
 
     if unpack_tar and tar_path is not None:
         if tar_path.exists():
@@ -406,6 +435,8 @@ def prepare_colab_dataset(
             converted += 1
         if converted:
             print(f"[AUTOFIX] Автоматически приведено к 22050 Гц моно: {converted} файлов.")
+    if reset_on_change and (ds_dir / "train_manifest.jsonl").exists():
+        state_file.write_text(json.dumps(state_sig, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
