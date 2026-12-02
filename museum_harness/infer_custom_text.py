@@ -263,7 +263,9 @@ def synth_single_universal(
     cache_dir = Path("/content/model_cache") if Path("/content").exists() else Path("vocoder_cache")
     if custom_model_source and custom_model_source.strip():
         ext_guess = ".onnx" if custom_model_source.strip().lower().endswith(".onnx") else ".pt"
-        ckpt_file = resolve_remote_or_local_file(custom_model_source.strip(), cache_dir, f"custom_model{ext_guess}")
+        ckpt_file = resolve_remote_or_local_file(
+            custom_model_source.strip(), cache_dir, f"custom_model{ext_guess}", drive_dir=drive_dir
+        )
         info = inspect_pt_light(ckpt_file)
     else:
         ckpt_file, info = resolve_checkpoint_smart(drive_dir, engine_target, model_select)

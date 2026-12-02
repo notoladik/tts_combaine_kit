@@ -40,12 +40,8 @@ def _is_auto(val: Optional[str]) -> bool:
 
 def _resolve_base_ckpt(raw_base: str, ckpt_dir: Path, drive_dir: Path) -> Path:
     if not _is_auto(raw_base):
-        cand_str = raw_base.split()[0].strip()
-        for local_cand in (Path(cand_str), ckpt_dir / cand_str, drive_dir / cand_str):
-            if local_cand.is_file():
-                return local_cand
         cache_dir = Path("/content/model_cache") if Path("/content").exists() else ckpt_dir
-        return resolve_remote_or_local_file(raw_base.strip(), cache_dir, "base_pretrained.pt")
+        return resolve_remote_or_local_file(raw_base.strip(), cache_dir, "base_pretrained.pt", drive_dir=drive_dir)
 
     candidates = [
         ckpt_dir / "best_val.pt",
@@ -164,6 +160,7 @@ def main():
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -198,19 +195,20 @@ def main():
     if not _is_auto(args.target_speaker_id):
         target_slot = int(str(args.target_speaker_id).split()[0])
 
-    if not _is_auto(args.out_ckpt) and Path(args.out_ckpt).is_file():
-        resume_pt = Path(args.out_ckpt)
-    elif target_slot is not None:
-        for pt, sid, vname, st in existing_ft:
-            if sid == target_slot and (not vname or vname == model_name) and st < args.steps:
-                resume_pt = pt
-                break
-    else:
-        for pt, sid, vname, st in existing_ft:
-            if vname == model_name and st < args.steps:
-                resume_pt = pt
-                target_slot = sid
-                break
+    if args.start_from != "fresh":
+        if not _is_auto(args.out_ckpt) and Path(args.out_ckpt).is_file():
+            resume_pt = Path(args.out_ckpt)
+        elif target_slot is not None:
+            for pt, sid, vname, st in existing_ft:
+                if sid == target_slot and (not vname or vname == model_name) and st < args.steps:
+                    resume_pt = pt
+                    break
+        else:
+            for pt, sid, vname, st in existing_ft:
+                if vname == model_name and st < args.steps:
+                    resume_pt = pt
+                    target_slot = sid
+                    break
 
     if resume_pt is not None:
         ckpt_path = resume_pt

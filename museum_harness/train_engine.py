@@ -80,12 +80,126 @@ def _run(cmd, cwd=None):
     subprocess.run([str(x) for x in cmd], cwd=str(cwd) if cwd else None, check=True)
 
 
+def _sanitize_name(raw: str, default: str = "") -> str:
+    import re as _re
+    v = (raw or "").strip()
+    if not v or v.lower().startswith("auto"):
+        return default
+    return _re.sub(r"[^\w\-]+", "_", v, flags=_re.UNICODE).strip("_") or default
+
+
+def _guess_voice_name(ds_root: Path) -> str:
+    meta_p = ds_root / "latest_uploaded_meta.json"
+    if meta_p.is_file():
+        try:
+            vn = json.loads(meta_p.read_text(encoding="utf-8")).get("speaker_name") or ""
+            if vn:
+                return _sanitize_name(vn, "voice")
+        except Exception:
+            pass
+    mf = ds_root / "train_manifest.jsonl"
+    if mf.is_file():
+        for line in mf.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    vn = json.loads(line).get("speaker_name") or ""
+                    if vn:
+                        return _sanitize_name(vn, "voice")
+                except Exception:
+                    pass
+    return "finetune"
+
+
+def _prepare_finetune_data_root(ds_root: Path, tag: str) -> Path:
+    latest_mf = ds_root / "latest_uploaded_manifest.jsonl"
+    train_mf = ds_root / "train_manifest.jsonl"
+    if not latest_mf.is_file() or not train_mf.is_file():
+        return ds_root
+    up_rows = [json.loads(l) for l in latest_mf.read_text(encoding="utf-8").splitlines() if l.strip()]
+    tr_rows = [json.loads(l) for l in train_mf.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not up_rows:
+        return ds_root
+    up_spks = {int(r.get("speaker_id", 0)) for r in up_rows}
+    tr_spks = {int(r.get("speaker_id", 0)) for r in tr_rows}
+    if tr_spks <= up_spks and len(tr_rows) <= len(up_rows) + 5:
+        return ds_root
+
+    ft_dir = ds_root.parent / f"ft_data_{_sanitize_name(tag, 'voice')}"
+    ft_dir.mkdir(parents=True, exist_ok=True)
+    wavs_link = ft_dir / "wavs"
+    if not wavs_link.exists():
+        try:
+            os.symlink(str(ds_root / "wavs"), str(wavs_link))
+        except Exception:
+            import shutil
+            shutil.copytree(str(ds_root / "wavs"), str(wavs_link), dirs_exist_ok=True)
+
+    val_n = max(1, min(len(up_rows) // 10, 20)) if len(up_rows) > 4 else 1
+    ft_val = up_rows[:val_n]
+    ft_train = up_rows[val_n:] if len(up_rows) > val_n else up_rows
+    (ft_dir / "train_manifest.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in ft_train) + "\n", encoding="utf-8")
+    (ft_dir / "val_manifest.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in ft_val) + "\n", encoding="utf-8")
+    coqui_lines = ["audio_file|text|speaker_name"]
+    for r in ft_train + ft_val:
+        txt_c = str(r.get("text", "")).replace("+", "").replace("|", " ").strip()
+        spk_n = str(r.get("speaker_name", f"spk{r.get('speaker_id', 0)}")).replace("|", "_").strip()
+        coqui_lines.append(f"{r['wav']}|{txt_c}|{spk_n}")
+    (ft_dir / "metadata_coqui.csv").write_text("\n".join(coqui_lines) + "\n", encoding="utf-8")
+    print(f"[FINETUNE DATA] Выделен только новый голос ({len(ft_train)} train / {len(ft_val)} val) -> {ft_dir}")
+    return ft_dir
+
+
+def _resolve_engine_run_dir(drive_dir: Path, base_folder: str, args) -> tuple[Path, str]:
+    custom_m = _sanitize_name(getattr(args, "model_name", ""), "")
+    is_ft = bool(getattr(args, "finetune", False))
+    if custom_m:
+        return drive_dir / "museum_runs" / f"{base_folder}__{custom_m}", custom_m
+    if is_ft:
+        vname = _guess_voice_name(Path(args.data_root))
+        return drive_dir / "museum_runs" / f"{base_folder}__ft_{vname}", f"{base_folder}_ft_{vname}"
+    return drive_dir / "museum_runs" / base_folder, base_folder
+
+
+def _resolve_base_for_engine(drive_dir: Path, base_folder: str, args, exts: tuple[str, ...] = (".pt", ".pth", ".ckpt")) -> str:
+    raw = str(getattr(args, "base_ckpt", "") or "").strip()
+    if raw and not raw.lower().startswith("auto"):
+        return raw
+    if not getattr(args, "finetune", False):
+        return ""
+    base_dir = drive_dir / "museum_runs" / base_folder
+    if base_dir.is_dir():
+        for name in ("best_val.pt", "latest.pt", "best_model.pth"):
+            if (base_dir / name).is_file():
+                return str(base_dir / name)
+        cands = sorted(
+            [p for p in base_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts and not p.name.startswith("D_")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if cands:
+            return str(cands[0])
+    raise FileNotFoundError(
+        f"Для файнтюна '{base_folder}' не найдена базовая модель в {base_dir}! "
+        f"Сначала обучи базовый претрейн или укажи путь / ссылку Google Drive / URL в BASE_MODEL_OR_URL."
+    )
+
+
+def _download_if_needed(src: str, drive_dir: Path, default_name: str) -> str:
+    if not src or src.lower().startswith("auto"):
+        return ""
+    from frankenstein_engine.vocoder_bridge import resolve_remote_or_local_file
+    cache_dir = Path("/content/model_cache") if Path("/content").exists() else (drive_dir / "_cache")
+    return str(resolve_remote_or_local_file(src, cache_dir, default_name, drive_dir=drive_dir))
+
+
 def run_frankenstein(args):
-    m_name = args.model_name.strip() if args.model_name.strip() and not args.model_name.strip().lower().startswith("auto") else "frankenstein_base"
+    custom_m = _sanitize_name(args.model_name, "")
+    m_name = custom_m or "frankenstein_base"
+    ckpt_dir = (Path(args.drive_dir) / "checkpoints" / custom_m) if custom_m else (Path(args.drive_dir) / "checkpoints")
     cmd = [
         sys.executable, "-m", "frankenstein_engine.train",
         "--data-root", args.data_root,
-        "--ckpt-dir", str(Path(args.drive_dir) / "checkpoints"),
+        "--ckpt-dir", str(ckpt_dir),
         "--model-name", m_name,
         "--batch-size", str(args.batch_size),
         "--lr", str(args.lr),
@@ -97,7 +211,7 @@ def run_frankenstein(args):
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
-    if args.base_ckpt.strip() and not args.base_ckpt.strip().lower().startswith("auto") and args.start_from == "fresh":
+    if args.base_ckpt.strip() and not args.base_ckpt.strip().lower().startswith("auto"):
         cmd.extend(["--warm-start-ckpt", args.base_ckpt.strip()])
     if args.scale_lr_by_batch:
         cmd.append("--scale-lr-by-batch")
@@ -127,6 +241,8 @@ def run_frankenstein_finetune(args):
         "--save-every", str(min(args.save_every, 500)),
         "--eval-every", str(min(args.eval_every, 500)),
         "--batch-size", str(min(args.batch_size, 16)),
+        "--lr", str(min(args.lr, 1e-4)),
+        "--start-from", args.start_from,
     ]
     _run(cmd)
 
@@ -140,11 +256,16 @@ def run_coqui(arch: str, args):
         print("[Coqui] Устанавливаем coqui-tts...")
         _run([sys.executable, "-m", "pip", "install", "-q", "coqui-tts"])
 
-    runs_root = Path(args.drive_dir) / "museum_runs"
-    arch_dir = runs_root / arch
+    drive_dir = Path(args.drive_dir)
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), f"coqui_{arch}") if args.finetune else Path(args.data_root)
+    arch_dir, m_name = _resolve_engine_run_dir(drive_dir, arch, args)
     arch_dir.mkdir(parents=True, exist_ok=True)
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, arch, args, (".pth", ".pt")), drive_dir, f"base_coqui_{arch}.pth")
 
-    cfg = build_coqui_config(arch, args.data_root, str(runs_root))
+    cfg = build_coqui_config(arch, str(ds_root), str(arch_dir.parent))
+    cfg["output_path"] = str(arch_dir)
+    if args.finetune:
+        cfg["lr"] = min(float(cfg.get("lr", args.lr)), 1e-4)
     cfg["batch_size"] = args.batch_size
     cfg["save_step"] = args.save_every
     cfg_path = arch_dir / "config_generated.json"
@@ -156,11 +277,15 @@ def run_coqui(arch: str, args):
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    if existing_runs:
+    if args.start_from != "fresh" and existing_runs:
         print(f"[Coqui автоподхват] Продолжаем обучение из {existing_runs[0]}")
         _run([sys.executable, "-m", "TTS.bin.train_tts", "--continue_path", str(existing_runs[0])])
     else:
-        _run([sys.executable, "-m", "TTS.bin.train_tts", "--config_path", str(cfg_path)])
+        cmd = [sys.executable, "-m", "TTS.bin.train_tts", "--config_path", str(cfg_path)]
+        if base_src:
+            print(f"[Coqui WARM-START/FINETUNE] Базовая модель: {base_src}")
+            cmd.extend(["--restore_path", base_src])
+        _run(cmd)
 
 
 def run_coqui_vocoder(voc_key: str, args):
@@ -172,11 +297,14 @@ def run_coqui_vocoder(voc_key: str, args):
         print("[Coqui] Устанавливаем coqui-tts...")
         _run([sys.executable, "-m", "pip", "install", "-q", "coqui-tts"])
 
-    runs_root = Path(args.drive_dir) / "museum_runs"
-    voc_dir = runs_root / f"vocoder_{voc_key}"
+    drive_dir = Path(args.drive_dir)
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), f"coqui_voc_{voc_key}") if args.finetune else Path(args.data_root)
+    voc_dir, _ = _resolve_engine_run_dir(drive_dir, f"vocoder_{voc_key}", args)
     voc_dir.mkdir(parents=True, exist_ok=True)
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, f"vocoder_{voc_key}", args, (".pth", ".pt")), drive_dir, f"base_coqui_voc_{voc_key}.pth")
 
-    cfg = build_coqui_vocoder_config(voc_key, args.data_root, str(runs_root))
+    cfg = build_coqui_vocoder_config(voc_key, str(ds_root), str(voc_dir.parent))
+    cfg["output_path"] = str(voc_dir)
     cfg["batch_size"] = min(args.batch_size, 32)
     cfg["save_step"] = args.save_every
     cfg_path = voc_dir / "vocoder_config_generated.json"
@@ -187,11 +315,14 @@ def run_coqui_vocoder(voc_key: str, args):
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    if existing_runs:
+    if args.start_from != "fresh" and existing_runs:
         print(f"[Coqui Vocoder автоподхват] Продолжаем из {existing_runs[0]}")
         _run([sys.executable, "-m", "TTS.bin.train_vocoder", "--continue_path", str(existing_runs[0])])
     else:
-        _run([sys.executable, "-m", "TTS.bin.train_vocoder", "--config_path", str(cfg_path)])
+        cmd = [sys.executable, "-m", "TTS.bin.train_vocoder", "--config_path", str(cfg_path)]
+        if base_src:
+            cmd.extend(["--restore_path", base_src])
+        _run(cmd)
 
 
 def _ensure_legacy_repo(repo_key: str, dest_root: Path, fork_owner: str = "") -> Path:
@@ -206,7 +337,9 @@ def _ensure_legacy_repo(repo_key: str, dest_root: Path, fork_owner: str = "") ->
 
 
 def run_legacy(repo_key: str, args):
-    ds_root = Path(args.data_root)
+    drive_dir = Path(args.drive_dir)
+    base_folder = f"legacy_{repo_key}"
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), base_folder) if args.finetune else Path(args.data_root)
     cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
     export_classic_filelists(ds_root, cfg_out)
     export_pwg_vocoder_config(cfg_out)
@@ -214,8 +347,18 @@ def run_legacy(repo_key: str, args):
     legacy_root = Path("/content/legacy_repos") if Path("/content").exists() else Path("legacy_museum_repos")
     repo_dir = _ensure_legacy_repo(repo_key, legacy_root, args.fork_owner)
 
-    run_out = Path(args.drive_dir) / "museum_runs" / f"legacy_{repo_key}"
+    run_out, _ = _resolve_engine_run_dir(drive_dir, base_folder, args)
     run_out.mkdir(parents=True, exist_ok=True)
+    base_src = _download_if_needed(
+        _resolve_base_for_engine(drive_dir, base_folder, args, (".pth", ".pt")),
+        drive_dir,
+        f"base_legacy_{repo_key}.pth",
+    )
+    if base_src and repo_key in ("vits_orig", "vits2", "glow_tts"):
+        if not list(run_out.glob("G_*.pth")):
+            import shutil as _shutil
+            _shutil.copy2(base_src, run_out / "G_0.pth")
+            print(f"[legacy:{repo_key} WARM-START] Подложен базовый чекпоинт {base_src} -> {run_out / 'G_0.pth'}")
 
     # Обновляем путь вывода в общем конфиге под Google Drive
     cfg_file = cfg_out / "vits_glow_canonical.json"
@@ -354,12 +497,15 @@ def run_legacy(repo_key: str, args):
 
 
 def run_museum_acoustic(arch: str, args):
-    run_out = Path(args.drive_dir) / "museum_runs" / f"museum_{arch}"
-    m_name = args.model_name.strip() if getattr(args, "model_name", "").strip() and not args.model_name.strip().lower().startswith("auto") else f"museum_{arch}"
+    drive_dir = Path(args.drive_dir)
+    base_folder = f"museum_{arch}"
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), base_folder) if args.finetune else Path(args.data_root)
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
+    base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
     if arch == "vits":
         cmd = [
             sys.executable, "-m", "museum_engines.vits_e2e",
-            "--data-root", args.data_root,
+            "--data-root", str(ds_root),
             "--ckpt-dir", str(run_out),
             "--model-name", m_name,
             "--batch-size", str(min(args.batch_size, 16)),
@@ -369,12 +515,16 @@ def run_museum_acoustic(arch: str, args):
             "--save-every", str(args.save_every),
             "--eval-every", str(args.eval_every),
         ]
+        if base_src:
+            cmd.extend(["--base-ckpt", base_src])
+        if args.finetune:
+            cmd.append("--finetune")
         _run(cmd)
         return
     cmd = [
         sys.executable, "-m", "museum_engines.train_acoustic",
         "--arch", arch,
-        "--data-root", args.data_root,
+        "--data-root", str(ds_root),
         "--ckpt-dir", str(run_out),
         "--model-name", m_name,
         "--batch-size", str(min(args.batch_size, 16)),
@@ -386,6 +536,10 @@ def run_museum_acoustic(arch: str, args):
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
+    if base_src:
+        cmd.extend(["--base-ckpt", base_src])
+    if args.finetune:
+        cmd.append("--finetune")
     if args.scale_lr_by_batch:
         cmd.append("--scale-lr-by-batch")
     if args.lr_decay:
@@ -394,20 +548,31 @@ def run_museum_acoustic(arch: str, args):
 
 
 def run_vocoder_train(arch: str, args):
-    run_out = Path(args.drive_dir) / "museum_runs" / f"vocoder_{arch}"
-    onnx_out = Path(args.drive_dir) / "vocoders" / f"{arch}_22k.onnx"
+    drive_dir = Path(args.drive_dir)
+    base_folder = f"vocoder_{arch}"
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), base_folder) if args.finetune else Path(args.data_root)
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
+    base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
+    onnx_name = f"{m_name}.onnx" if (m_name != base_folder) else f"{arch}_22k.onnx"
+    onnx_out = drive_dir / "vocoders" / onnx_name
     cmd = [
         sys.executable, "-m", "museum_engines.train_vocoders",
         "--arch", arch,
-        "--data-root", args.data_root,
+        "--data-root", str(ds_root),
         "--out-dir", str(run_out),
         "--onnx-out", str(onnx_out),
+        "--model-name", m_name,
+        "--start-from", args.start_from,
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(args.lr),
         "--max-steps", str(args.max_steps),
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
+    if base_src:
+        cmd.extend(["--base-ckpt", base_src])
+    if args.finetune:
+        cmd.append("--finetune")
     _run(cmd)
 
 
@@ -419,15 +584,17 @@ def _ensure_espeak_ng():
 
 
 def run_modern_standalone(target: str, args):
-    ds_root = Path(args.data_root)
+    drive_dir = Path(args.drive_dir)
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), target) if args.finetune else Path(args.data_root)
     cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
     export_classic_filelists(ds_root, cfg_out)
     export_piper_metadata(ds_root, cfg_out)
 
     legacy_root = Path("/content/legacy_repos") if Path("/content").exists() else Path("legacy_museum_repos")
     repo_dir = _ensure_legacy_repo(target, legacy_root)
-    run_out = Path(args.drive_dir) / "museum_runs" / target
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, target, args)
     run_out.mkdir(parents=True, exist_ok=True)
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, target, args, (".ckpt", ".pt")), drive_dir, f"base_{target}.ckpt")
     _ensure_espeak_ng()
 
     if target == "piper":
@@ -449,7 +616,7 @@ def run_modern_standalone(target: str, args):
         for r in train_rows:
             fname = Path(r["wav"]).name
             txt = r["text"].replace("+", "")
-            if len(speakers) > 1:
+            if len(speakers) > 1 or args.finetune or base_src:
                 csv_lines.append(f"{fname}|{r['speaker_id']}|{txt}")
             else:
                 csv_lines.append(f"{fname}|{txt}")
@@ -459,7 +626,7 @@ def run_modern_standalone(target: str, args):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             sys.executable, "-m", "piper.train", "fit",
-            "--data.voice_name", "frankenstein_ru",
+            "--data.voice_name", m_name,
             "--data.csv_path", str(piper_csv),
             "--data.audio_dir", str(ds_root / "wavs"),
             "--model.sample_rate", "22050",
@@ -471,8 +638,11 @@ def run_modern_standalone(target: str, args):
             "--trainer.max_steps", str(args.max_steps),
         ]
         ckpts = sorted(run_out.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if ckpts:
+        if args.start_from != "fresh" and ckpts:
             cmd.extend(["--ckpt_path", str(ckpts[0])])
+        elif base_src:
+            print(f"[Piper FINETUNE/WARM-START] Дообучение от чекпоинта: {base_src}")
+            cmd.extend(["--ckpt_path", base_src])
         _run(cmd, cwd=repo_dir)
 
     elif target == "matcha_tts":
@@ -518,12 +688,19 @@ def run_modern_standalone(target: str, args):
             "seed": 1234,
         }
         data_yaml.write_text(json.dumps(yaml_cfg, indent=2) + "\n", encoding="utf-8")
-        _run([
+        cmd_m = [
             sys.executable, "matcha/train.py",
             "data=frankenstein_ru",
             f"trainer.max_steps={args.max_steps}",
             f"paths.output_dir={run_out}",
-        ], cwd=repo_dir)
+        ]
+        m_ckpts = sorted(run_out.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if args.start_from != "fresh" and m_ckpts:
+            cmd_m.append(f"ckpt_path={m_ckpts[0]}")
+        elif base_src:
+            print(f"[Matcha-TTS FINETUNE/WARM-START] Базовый чекпоинт: {base_src}")
+            cmd_m.append(f"ckpt_path={base_src}")
+        _run(cmd_m, cwd=repo_dir)
 
 
 def main():
@@ -553,9 +730,12 @@ def main():
     ap.add_argument("--new-manifest", default="auto")
     ap.add_argument("--target-speaker-id", default="auto")
     ap.add_argument("--init-from", default="auto")
+    ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх базовой модели для любого движка")
     args = ap.parse_args()
 
     eng = args.engine
+    if args.finetune and eng == "frankenstein":
+        eng = "frankenstein_finetune"
     if args.prepare_only:
         ds_root = Path(args.data_root)
         cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")

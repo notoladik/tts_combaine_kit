@@ -58,26 +58,33 @@ def main():
     ap.add_argument("--max-steps", type=int, default=50000)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
+    ap.add_argument("--base-ckpt", default="", help="Локальный путь, имя, URL или Drive ID базового вокодера")
+    ap.add_argument("--model-name", default="")
+    ap.add_argument("--finetune", action="store_true")
     args = ap.parse_args()
 
     cfg = FrankensteinConfig()
     data_root = Path(args.data_root)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    m_name = args.model_name.strip() or out_dir.name
     onnx_out = Path(args.onnx_out) if args.onnx_out else (out_dir / f"{args.arch}_22k.onnx")
+    drive_guess = out_dir.parents[1] if out_dir.parent.name == "museum_runs" else out_dir.parent
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_ds = WavMelSegmentDataset(data_root / "train_manifest.jsonl", data_root, cfg, segment_frames=args.segment_frames, train=True)
     val_ds = WavMelSegmentDataset(data_root / "val_manifest.jsonl", data_root, cfg, segment_frames=args.segment_frames, train=False)
 
+    eff_lr = min(args.lr, 1e-4) if args.finetune else args.lr
     gen = build_vocoder_generator(args.arch, cfg.n_mels).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     msd = MultiScaleDiscriminator().to(device)
     stft_loss_fn = MultiResolutionSTFTLoss().to(device)
     mel_ext = CanonicalMelExtractor(cfg).to(device)
 
-    opt_g = torch.optim.AdamW(gen.parameters(), lr=args.lr, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(list(mpd.parameters()) + list(msd.parameters()), lr=args.lr, betas=(0.8, 0.99))
+    opt_g = torch.optim.AdamW(gen.parameters(), lr=eff_lr, betas=(0.8, 0.99))
+    opt_d = torch.optim.AdamW(list(mpd.parameters()) + list(msd.parameters()), lr=eff_lr, betas=(0.8, 0.99))
 
     tb = None
     try:
@@ -89,8 +96,9 @@ def main():
     step = 0
     best_val = float("inf")
     latest_p = out_dir / "latest.pt"
-    if latest_p.exists():
-        ck = torch.load(str(latest_p), map_location=device, weights_only=False)
+    resume_p = (out_dir / "best_val.pt") if args.start_from == "best_val" else latest_p
+    if args.start_from != "fresh" and resume_p.exists():
+        ck = torch.load(str(resume_p), map_location=device, weights_only=False)
         gen.load_state_dict(ck["gen"])
         mpd.load_state_dict(ck["mpd"])
         msd.load_state_dict(ck["msd"])
@@ -98,7 +106,27 @@ def main():
         opt_d.load_state_dict(ck["opt_d"])
         step = int(ck.get("step", 0))
         best_val = float(ck.get("best_val", float("inf")))
-        print(f"[Вокодер {args.arch}] Продолжаем с шага {step}")
+        print(f"[Вокодер {args.arch}] Продолжаем с шага {step} из {resume_p}")
+    elif args.base_ckpt.strip():
+        from frankenstein_engine.vocoder_bridge import resolve_remote_or_local_file
+        cache_dir = Path("/content/model_cache") if Path("/content").exists() else out_dir
+        base_p = resolve_remote_or_local_file(args.base_ckpt.strip(), cache_dir, f"base_{args.arch}.pt", drive_dir=drive_guess)
+        b_ck = torch.load(str(base_p), map_location=device, weights_only=False)
+        g_state = b_ck.get("gen", b_ck.get("generator", b_ck))
+        cur_g = gen.state_dict()
+        loaded_g = 0
+        for k, v in g_state.items():
+            if k in cur_g and cur_g[k].shape == v.shape:
+                cur_g[k] = v.to(device)
+                loaded_g += 1
+        gen.load_state_dict(cur_g)
+        for disc_name, disc_mod in (("mpd", mpd), ("msd", msd)):
+            if disc_name in b_ck:
+                try:
+                    disc_mod.load_state_dict(b_ck[disc_name])
+                except Exception:
+                    pass
+        print(f"[Вокодер {args.arch} WARM-START] Загружено {loaded_g}/{len(cur_g)} слоёв из {base_p} (lr={eff_lr:.2e})")
 
     loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, drop_last=len(train_ds) >= args.batch_size)
 
@@ -181,7 +209,8 @@ def main():
                     tb.add_scalar("val/stft", mean_v, step)
 
             if step % args.save_every == 0 or is_best:
-                state = {"step": step, "arch": args.arch, "best_val": best_val,
+                state = {"step": step, "arch": args.arch, "engine": f"vocoder:{args.arch}",
+                         "model_name": m_name, "best_val": best_val,
                          "gen": gen.state_dict(), "mpd": mpd.state_dict(), "msd": msd.state_dict(),
                          "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict()}
                 tmp = out_dir / "latest.pt.tmp"

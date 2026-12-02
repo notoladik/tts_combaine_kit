@@ -202,7 +202,7 @@ def main():
         print(f"[АВТОПОДХВАТ] Продолжаем с шага {step} из {resume_path} (base_lr={base_lr:.6g}, best_val={best_val_loss:.4f})")
     elif args.warm_start_ckpt.strip():
         cache_dir = Path("/content/model_cache") if Path("/content").exists() else ckpt_dir
-        ws_path = resolve_remote_or_local_file(args.warm_start_ckpt.strip(), cache_dir, "warm_start_base.pt")
+        ws_path = resolve_remote_or_local_file(args.warm_start_ckpt.strip(), cache_dir, "warm_start_base.pt", drive_dir=ckpt_dir.parent)
         ws_ckpt = torch.load(str(ws_path), map_location=device, weights_only=False)
         ws_state = ws_ckpt.get("model", ws_ckpt)
         cur_state = model.state_dict()

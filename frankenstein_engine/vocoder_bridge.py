@@ -42,35 +42,124 @@ def build_htk_unnorm_mel_basis(sr: int, n_fft: int, n_mels: int, fmin: float, fm
     return weights
 
 
-def resolve_remote_or_local_file(source: str, cache_dir: Path, default_name: str) -> Path:
+def _extract_model_from_bundle(bundle_dir: Path) -> Optional[Path]:
+    exts = (".pt", ".pth", ".ckpt", ".onnx")
+    cands = [p for p in bundle_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts]
+    if not cands:
+        return None
+    priority = ("best_val.pt", "best_model.pth", "frankenstein_finalized.pt", "latest.pt")
+    for pname in priority:
+        for c in cands:
+            if c.name == pname:
+                return c
+    return sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+
+
+def resolve_remote_or_local_file(
+    source: str,
+    cache_dir: Path,
+    default_name: str,
+    drive_dir: Optional[Path] = None,
+) -> Path:
     """
-    Принимает локальный путь, URL (http/https) или Google Drive ID (как в Colab-пайплайнах)
-    и возвращает путь к локальному файлу, скачивая при необходимости.
+    Принимает локальный путь, относительное имя на Google Drive, URL (HTTP/HF/Google Drive файл или папка),
+    архив (.zip/.tar) или голый Google Drive File ID — скачивает/распаковывает в уникальный кэш без коллизий.
     """
+    import hashlib
+    import shutil
+    import tarfile
+    import zipfile
+
     src = source.strip()
-    local_p = Path(src)
-    if local_p.exists():
-        return local_p
+    local_cands = [Path(src)]
+    if drive_dir is not None:
+        dd = Path(drive_dir)
+        local_cands.extend([
+            dd / src,
+            dd / "checkpoints" / src,
+            dd / "exports" / src,
+            dd / "museum_runs" / src,
+            dd / "vocoders" / src,
+        ])
+    for lp in local_cands:
+        if lp.is_file():
+            return lp
+        if lp.is_dir():
+            found = _extract_model_from_bundle(lp)
+            if found is not None:
+                return found
 
+    cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    target = cache_dir / default_name
-    if target.exists() and target.stat().st_size > 1024:
-        return target
+    src_hash = hashlib.md5(src.encode("utf-8")).hexdigest()[:10]
+    def_p = Path(default_name)
+    target = cache_dir / f"{def_p.stem}_{src_hash}{def_p.suffix}"
 
-    if src.startswith(("http://", "https://")):
-        if "drive.google.com" in src:
+    if "drive.google.com/drive/folders" in src:
+        folder_dir = cache_dir / f"gdrive_folder_{src_hash}"
+        if not folder_dir.exists() or not any(folder_dir.iterdir()):
             import gdown
-            gdown.download(src, str(target), fuzzy=True, quiet=False)
-        else:
-            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                target.write_bytes(resp.read())
-    else:
-        import gdown
-        gdown.download(f"https://drive.google.com/uc?id={src}", str(target), quiet=False)
+            folder_dir.mkdir(parents=True, exist_ok=True)
+            gdown.download_folder(src, output=str(folder_dir), quiet=False, use_cookies=False)
+        found = _extract_model_from_bundle(folder_dir)
+        if found is None:
+            raise FileNotFoundError(f"В папке Google Drive не найдено файлов модели (.pt/.pth/.ckpt/.onnx): {src}")
+        return found
 
-    if not target.exists():
-        raise FileNotFoundError(f"Не удалось получить файл вокодера: {source}")
+    if not (target.exists() and target.stat().st_size > 1024):
+        if src.startswith(("http://", "https://")):
+            if "drive.google.com" in src or "docs.google.com" in src:
+                import gdown
+                out = gdown.download(src, str(target), fuzzy=True, quiet=False)
+                if not out or not target.exists():
+                    raise FileNotFoundError(
+                        f"Не удалось скачать файл с Google Drive ({src}). Проверь, что доступ открыт по ссылке!"
+                    )
+            else:
+                req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    with open(target, "wb") as f_out:
+                        shutil.copyfileobj(resp, f_out, length=1024 * 1024)
+        else:
+            import gdown
+            out = gdown.download(f"https://drive.google.com/uc?id={src}", str(target), fuzzy=True, quiet=False)
+            if not out or not target.exists():
+                raise FileNotFoundError(
+                    f"Не удалось скачать файл по Google Drive ID '{src}'. Проверь ID и доступ по ссылке!"
+                )
+
+    if not target.exists() or target.stat().st_size == 0:
+        raise FileNotFoundError(f"Не удалось получить файл модели: {source}")
+
+    # Проверка на HTML-страницу ошибки вместо бинарника
+    head = target.read_bytes()[:256].lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html")):
+        target.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Вместо файла модели скачалась HTML-страница ({source}). На Google Drive открой доступ 'Все, у кого есть ссылка'!"
+        )
+
+    # Поддержка .zip / .tar архивов с моделью + config.json
+    if zipfile.is_zipfile(target):
+        ext_dir = cache_dir / f"bundle_{src_hash}"
+        if not ext_dir.exists():
+            with zipfile.ZipFile(target, "r") as zf:
+                zf.extractall(ext_dir)
+        found = _extract_model_from_bundle(ext_dir)
+        if found is None:
+            raise FileNotFoundError(f"Внутри скачанного ZIP-архива не найдено модели (.pt/.pth/.ckpt/.onnx): {source}")
+        return found
+
+    if tarfile.is_tarfile(target):
+        ext_dir = cache_dir / f"bundle_{src_hash}"
+        if not ext_dir.exists():
+            with tarfile.open(target, "r:*") as tf:
+                tf.extractall(ext_dir)
+        found = _extract_model_from_bundle(ext_dir)
+        if found is None:
+            raise FileNotFoundError(f"Внутри скачанного TAR-архива не найдено модели (.pt/.pth/.ckpt/.onnx): {source}")
+        return found
+
     return target
 
 

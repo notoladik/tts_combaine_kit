@@ -227,12 +227,21 @@ def resolve_checkpoint_smart(
     ms = (model_select or "auto").strip()
 
     if ms and not ms.lower().startswith(("auto", "последний")):
+        if ms.startswith(("http://", "https://")) or (len(ms) >= 20 and "/" not in ms and "\\" not in ms and "." not in ms):
+            from frankenstein_engine.vocoder_bridge import resolve_remote_or_local_file
+            cache_dir = Path("/content/model_cache") if Path("/content").exists() else (drive_dir / "_cache")
+            dl_p = resolve_remote_or_local_file(ms, cache_dir, "remote_model.pt", drive_dir=drive_dir)
+            return dl_p, inspect_pt_light(dl_p)
         direct_cands = [
             Path(ms),
             drive_dir / ms,
             drive_dir / "checkpoints" / ms,
+            drive_dir / "checkpoints" / ms / "best_val.pt",
+            drive_dir / "checkpoints" / ms / "latest.pt",
             drive_dir / "exports" / ms,
             drive_dir / "museum_runs" / ms,
+            drive_dir / "museum_runs" / ms / "best_val.pt",
+            drive_dir / "museum_runs" / ms / "latest.pt",
         ]
         for dc in direct_cands:
             if dc.is_file():
@@ -287,11 +296,12 @@ def resolve_checkpoint_smart(
                 if not (eng.startswith(ac_prefix) or ac_prefix in eng or ac_norm in fname or ac_prefix in mname):
                     continue
         if ms_key:
+            p_lower = str(item.get("path") or "").lower()
             if ms_key == "best_val.pt" and not fname.endswith("best_val.pt"):
                 continue
             elif ms_key == "latest.pt" and not fname.endswith("latest.pt"):
                 continue
-            elif ms_key not in mname and ms_key not in fname:
+            elif ms_key not in mname and ms_key not in fname and ms_key not in p_lower:
                 continue
         filtered.append(item)
 

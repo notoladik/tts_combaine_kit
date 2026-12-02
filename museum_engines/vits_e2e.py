@@ -294,6 +294,8 @@ def main():
     ap.add_argument("--max-steps", type=int, default=50000)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--base-ckpt", default="", help="Локальный путь, имя, URL или Drive ID базовой модели")
+    ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх --base-ckpt")
     args = ap.parse_args()
 
     cfg = FrankensteinConfig()
@@ -306,15 +308,30 @@ def main():
     val_ds = VITSE2EDataset(data_root / "val_manifest.jsonl", data_root, cfg)
     active_speakers = sorted({int(r["speaker_id"]) for r in train_ds.rows})
     m_name = args.model_name.strip() or ckpt_dir.name
+    drive_guess = ckpt_dir.parents[1] if ckpt_dir.parent.name == "museum_runs" else ckpt_dir.parent
 
+    speaker_f0_hz: dict[int, float] = {}
+    for sid in active_speakers:
+        vals = []
+        for r in [x for x in train_ds.rows if int(x["speaker_id"]) == sid][:40]:
+            f0_p = data_root / Path(r["wav"]).with_suffix(".f0.npy")
+            if f0_p.is_file():
+                f0 = np.load(str(f0_p))
+                v = f0[f0 > 55.0]
+                if len(v) > 5:
+                    vals.append(float(np.median(v)))
+        if vals:
+            speaker_f0_hz[sid] = round(float(np.median(vals)), 1)
+
+    eff_lr = min(args.lr, 1e-4) if args.finetune else args.lr
     model = MuseumVITS(cfg).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     msd = MultiScaleDiscriminator().to(device)
     stft_loss_fn = MultiResolutionSTFTLoss().to(device)
     mel_ext = CanonicalMelExtractor(cfg).to(device)
 
-    opt_g = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(list(mpd.parameters()) + list(msd.parameters()), lr=args.lr, betas=(0.8, 0.99))
+    opt_g = torch.optim.AdamW(model.parameters(), lr=eff_lr, betas=(0.8, 0.99))
+    opt_d = torch.optim.AdamW(list(mpd.parameters()) + list(msd.parameters()), lr=eff_lr, betas=(0.8, 0.99))
 
     tb = None
     try:
@@ -325,6 +342,8 @@ def main():
 
     step = 0
     best_val = float("inf")
+    b_spks_prev: set[int] = set()
+    b_f0_prev: dict[int, float] = {}
     resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
     if args.start_from != "fresh" and resume_p.exists():
         ck = torch.load(str(resume_p), map_location=device, weights_only=False)
@@ -337,7 +356,51 @@ def main():
             opt_d.load_state_dict(ck["opt_d"])
         step = int(ck.get("step", 0))
         best_val = float(ck.get("best_val", float("inf")))
+        b_spks_prev = set(int(x) for x in (ck.get("active_speakers") or []))
+        b_f0_prev = {int(k): float(v) for k, v in (ck.get("speaker_f0_hz") or {}).items()}
         print(f"[museum:vits] Продолжаем с шага {step} из {resume_p}")
+    elif args.base_ckpt.strip():
+        from frankenstein_engine.vocoder_bridge import resolve_remote_or_local_file
+        cache_dir = Path("/content/model_cache") if Path("/content").exists() else ckpt_dir
+        base_p = resolve_remote_or_local_file(args.base_ckpt.strip(), cache_dir, "base_vits.pt", drive_dir=drive_guess)
+        b_ck = torch.load(str(base_p), map_location=device, weights_only=False)
+        b_state = b_ck.get("model", b_ck)
+        cur_state = model.state_dict()
+        loaded_k = 0
+        for k, v in b_state.items():
+            if k in cur_state and cur_state[k].shape == v.shape:
+                cur_state[k] = v.to(device)
+                loaded_k += 1
+        model.load_state_dict(cur_state)
+        if "mpd" in b_ck and "msd" in b_ck:
+            try:
+                mpd.load_state_dict(b_ck["mpd"])
+                msd.load_state_dict(b_ck["msd"])
+            except Exception:
+                pass
+        b_spks_prev = set(int(x) for x in (b_ck.get("active_speakers") or []))
+        b_f0_prev = {int(k): float(v) for k, v in (b_ck.get("speaker_f0_hz") or {}).items()}
+        if args.finetune:
+            for new_sid in active_speakers:
+                if b_spks_prev and new_sid in b_spks_prev and not (len(active_speakers) == 1 and len(b_spks_prev) > 1):
+                    continue
+                new_f0 = speaker_f0_hz.get(new_sid, 0.0)
+                if b_f0_prev and new_f0 > 0:
+                    donor_sid = min(b_f0_prev.keys(), key=lambda d: abs(b_f0_prev[d] - new_f0))
+                elif b_spks_prev:
+                    donor_sid = sorted(b_spks_prev)[0]
+                else:
+                    donor_sid = 0
+                if donor_sid != new_sid:
+                    with torch.no_grad():
+                        for mk, mp in model.named_parameters():
+                            if mk.endswith(("spk_emb.weight", "speaker_emb.weight")) and new_sid < mp.size(0) and donor_sid < mp.size(0):
+                                mp[new_sid].copy_(mp[donor_sid])
+                print(f"[vits FINETUNE] Слот {new_sid} (F0={new_f0:.0f} Гц) инициализирован от донора {donor_sid}")
+        print(f"[vits WARM-START] Загружено {loaded_k}/{len(cur_state)} слоёв из {base_p} (lr={eff_lr:.2e})")
+
+    saved_speakers = sorted(b_spks_prev | set(active_speakers)) if args.finetune else active_speakers
+    saved_f0 = {**b_f0_prev, **speaker_f0_hz} if args.finetune else speaker_f0_hz
 
     while step < args.max_steps:
         sampler = build_balanced_sampler(train_ds)
@@ -422,7 +485,9 @@ def main():
             if step % args.save_every == 0 or is_best:
                 payload = {
                     "step": step, "arch": "vits", "engine": "museum:vits",
-                    "model_name": m_name, "active_speakers": active_speakers,
+                    "model_name": m_name, "active_speakers": saved_speakers,
+                    "speaker_f0_hz": saved_f0,
+                    "finetune_speaker_id": active_speakers[0] if (args.finetune and active_speakers) else None,
                     "best_val": best_val, "config": asdict(cfg),
                     "model": model.state_dict(), "mpd": mpd.state_dict(), "msd": msd.state_dict(),
                     "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(),
