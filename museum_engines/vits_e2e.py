@@ -1,0 +1,455 @@
+# -*- coding: utf-8 -*-
+"""
+vits_e2e.py — Нативный сквозной E2E VITS (Kim et al., 2021) на чистом PyTorch 2.x
+поверх нашего русского фронтенда (140 токенов, ударения '+', 64 слота голосов, 22050 Гц).
+
+Архитектура:
+- PhonemeEncoder (Prior) + MAS + DurationPredictor
+- PosteriorEncoder (80 мел -> латент z_q, mu_q, logs_q)
+- 4-слойный обратимый ResidualFlow (преобразует z_q -> z_p для KL-дивергенции с текстовым prior)
+- Встроенный HiFiGANGenerator (декодирует случайный срез z_q прямо в 22050 Гц волну)
+- MultiPeriodDiscriminator + MultiScaleDiscriminator + MultiResolutionSTFT + Mel L1 loss
+"""
+
+import argparse
+import math
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, Tuple
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from frankenstein_engine.config import FrankensteinConfig, PAD_ID
+from frankenstein_engine.dataset import FrankensteinDataset, build_balanced_sampler
+from frankenstein_engine.mas_aligner import maximum_path, generate_path, sequence_mask
+from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
+from frankenstein_engine.modules import PhonemeEncoder, ResidualNormalizingFlow
+from museum_engines.common_vocoder_losses import (
+    MultiPeriodDiscriminator,
+    MultiResolutionSTFTLoss,
+    MultiScaleDiscriminator,
+    discriminator_loss,
+    feature_matching_loss,
+    generator_loss,
+)
+from museum_engines.gan_vocoders import HiFiGANGenerator
+from museum_engines.glow_tts import GlowDurationPredictor
+
+
+class PosteriorEncoder(nn.Module):
+    """WaveNet-энкодер мел-спектрограммы в латентное пространство VITS."""
+
+    def __init__(self, in_ch: int = 80, out_ch: int = 80, hidden: int = 192, cond_dim: int = 96, n_layers: int = 6):
+        super().__init__()
+        self.pre = nn.Conv1d(in_ch, hidden, 1)
+        self.cond_proj = nn.Linear(cond_dim, hidden * 2)
+        self.convs = nn.ModuleList([
+            nn.Conv1d(hidden, hidden * 2, kernel_size=5, padding=2 * (2 ** (i % 3)), dilation=2 ** (i % 3))
+            for i in range(n_layers)
+        ])
+        self.res = nn.ModuleList([nn.Conv1d(hidden, hidden, 1) for _ in range(n_layers)])
+        self.proj = nn.Conv1d(hidden, out_ch * 2, 1)
+
+    def forward(self, mel: torch.Tensor, mel_mask: torch.Tensor, cond: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.pre(mel) * mel_mask
+        g_cond = self.cond_proj(cond).unsqueeze(-1)
+        for conv, res in zip(self.convs, self.res):
+            h = conv(x) + g_cond
+            a, b = h.chunk(2, dim=1)
+            h = torch.tanh(a) * torch.sigmoid(b)
+            x = (x + res(h)) * mel_mask
+        mu, logs = self.proj(x).chunk(2, dim=1)
+        logs = torch.clamp(logs, -5.0, 2.0)
+        z = (mu + torch.randn_like(mu) * torch.exp(logs)) * mel_mask
+        return z, mu * mel_mask, logs * mel_mask
+
+
+class MuseumVITS(nn.Module):
+    def __init__(self, cfg: FrankensteinConfig, latent_dim: int = 80):
+        super().__init__()
+        self.cfg = cfg
+        self.latent_dim = latent_dim
+        self.hop_length = cfg.hop_length
+
+        n_spk = getattr(cfg, "num_speakers", getattr(cfg, "n_speakers", 64))
+        spk_dim = getattr(cfg, "spk_emb_dim", 128)
+        n_bw = getattr(cfg, "num_bandwidths", getattr(cfg, "n_bandwidths", 2))
+
+        self.text_encoder = PhonemeEncoder(cfg)
+        self.proj_prior = nn.Conv1d(cfg.d_model, latent_dim * 2, 1)
+
+        self.speaker_emb = nn.Embedding(n_spk, spk_dim)
+        self.bw_emb = nn.Embedding(n_bw, spk_dim)
+
+        self.dur_pred = GlowDurationPredictor(cfg.d_model, spk_dim, hidden=256, dropout=getattr(cfg, "dropout", 0.1))
+        self.posterior = PosteriorEncoder(cfg.n_mels, latent_dim, hidden=192, cond_dim=spk_dim, n_layers=6)
+        self.flow = ResidualNormalizingFlow(cfg)
+
+        # Компактный встроенный HiFi-GAN декодер (v2-профиль: быстро учится на T4 и быстро звучит на CPU)
+        self.dec_cond = nn.Linear(spk_dim, latent_dim)
+        self.decoder = HiFiGANGenerator(n_mels=latent_dim, upsample_initial_channel=256)
+
+    def _cond(self, speaker_id: torch.Tensor, bw_id: torch.Tensor) -> torch.Tensor:
+        return self.speaker_emb(speaker_id) + self.bw_emb(bw_id)
+
+    @staticmethod
+    def _slice_segments(x: torch.Tensor, ids_start: torch.Tensor, seg_size: int) -> torch.Tensor:
+        out = torch.zeros((x.size(0), x.size(1), seg_size), device=x.device, dtype=x.dtype)
+        for i in range(x.size(0)):
+            s = int(ids_start[i].item())
+            chunk = x[i, :, s:s + seg_size]
+            out[i, :, :chunk.size(-1)] = chunk
+        return out
+
+    def forward_train(
+        self,
+        phoneme_ids: torch.Tensor,
+        text_lengths: torch.Tensor,
+        target_mel: torch.Tensor,
+        mel_lengths: torch.Tensor,
+        wav: torch.Tensor,
+        speaker_id: torch.Tensor,
+        bw_id: torch.Tensor,
+        segment_frames: int = 32,
+        lang_ids: torch.Tensor = None,
+    ) -> Dict[str, torch.Tensor]:
+        device = phoneme_ids.device
+        b, _, t_mel = target_mel.shape
+        t_text = phoneme_ids.size(1)
+        if lang_ids is None:
+            lang_ids = torch.zeros_like(phoneme_ids)
+
+        text_mask = sequence_mask(text_lengths, t_text).unsqueeze(1).to(target_mel.dtype)
+        mel_mask = sequence_mask(mel_lengths, t_mel).unsqueeze(1).to(target_mel.dtype)
+        cond = self._cond(speaker_id, bw_id)
+
+        h_text = self.text_encoder(phoneme_ids, lang_ids, text_mask)[0]
+        mu_p, logs_p = self.proj_prior(h_text).chunk(2, dim=1)
+        logs_p = torch.clamp(logs_p, -5.0, 2.0)
+
+        z_q, mu_q, logs_q = self.posterior(target_mel, mel_mask, cond)
+        zero_ctx = torch.zeros((b, self.cfg.d_model, t_mel), device=device, dtype=target_mel.dtype)
+        z_p, _ = self.flow(z_q, mel_mask, zero_ctx, cond, reverse=False)
+
+        with torch.no_grad():
+            s_p_sq_r = torch.exp(-2.0 * logs_p)
+            neg_cent1 = torch.sum(-0.5 * math.log(2.0 * math.pi) - logs_p, dim=1, keepdim=True)
+            neg_cent2 = torch.matmul(-0.5 * (z_p ** 2).transpose(1, 2), s_p_sq_r)
+            neg_cent3 = torch.matmul(z_p.transpose(1, 2), mu_p * s_p_sq_r)
+            neg_cent4 = torch.sum(-0.5 * (mu_p ** 2) * s_p_sq_r, dim=1, keepdim=True)
+            log_prob = (neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4).transpose(1, 2)  # [B, T_text, T_mel]
+            attn = maximum_path(log_prob, text_mask.transpose(1, 2) * mel_mask)          # [B, T_text, T_mel]
+
+        mu_p_mel = torch.matmul(mu_p, attn) * mel_mask
+        logs_p_mel = torch.matmul(logs_p, attn) * mel_mask
+
+        # KL(q(z|mel) || p(z|text))
+        kl = (
+            logs_p_mel - logs_q - 0.5
+            + 0.5 * ((z_p - mu_p_mel) ** 2) * torch.exp(-2.0 * logs_p_mel)
+        )
+        kl_loss = (kl * mel_mask).sum() / torch.clamp(mel_mask.sum() * self.latent_dim, min=1.0)
+
+        # Duration loss
+        gt_dur = attn.sum(dim=2)
+        log_dur_gt = torch.log(torch.clamp(gt_dur, min=1.0)) * text_mask.squeeze(1)
+        log_dur_pred = self.dur_pred(h_text, text_mask, cond)
+        dur_loss = F.mse_loss(log_dur_pred, log_dur_gt, reduction="sum") / torch.clamp(text_mask.sum(), min=1.0)
+
+        # Вырезаем случайный сегмент z_q и декодируем в волну
+        seg = min(segment_frames, t_mel)
+        max_starts = torch.clamp(mel_lengths - seg, min=0)
+        ids_start = (torch.rand(b, device=device) * (max_starts.float() + 1.0)).long()
+        ids_start = torch.minimum(ids_start, max_starts)
+
+        z_slice = self._slice_segments(z_q + self.dec_cond(cond).unsqueeze(-1), ids_start, seg)
+        wav_fake = self.decoder(z_slice)  # [B, 1, seg * hop]
+
+        wav_seg_len = seg * self.hop_length
+        wav_real = torch.zeros((b, 1, wav_seg_len), device=device, dtype=wav.dtype)
+        for i in range(b):
+            ws = int(ids_start[i].item()) * self.hop_length
+            chunk = wav[i, ws:ws + wav_seg_len]
+            wav_real[i, 0, :chunk.size(-1)] = chunk
+
+        return {
+            "wav_fake": wav_fake,
+            "wav_real": wav_real,
+            "kl_loss": kl_loss,
+            "dur_loss": dur_loss,
+            "attn": attn,
+        }
+
+    @torch.no_grad()
+    def infer(
+        self,
+        phoneme_ids: torch.Tensor,
+        speaker_id: int = 0,
+        bw_id: int = 1,
+        length_scale: float = 1.0,
+        noise_scale: float = 0.667,
+        lang_ids: torch.Tensor = None,
+    ) -> Dict[str, torch.Tensor]:
+        device = phoneme_ids.device
+        b, t_text = phoneme_ids.shape
+        if lang_ids is None:
+            lang_ids = torch.zeros_like(phoneme_ids)
+
+        text_mask = torch.ones((b, 1, t_text), device=device, dtype=torch.float32)
+        spk_t = torch.full((b,), int(speaker_id), dtype=torch.long, device=device)
+        bw_t = torch.full((b,), int(bw_id), dtype=torch.long, device=device)
+        cond = self._cond(spk_t, bw_t)
+
+        h_text = self.text_encoder(phoneme_ids, lang_ids, text_mask)[0]
+        mu_p, logs_p = self.proj_prior(h_text).chunk(2, dim=1)
+        logs_p = torch.clamp(logs_p, -5.0, 2.0)
+
+        log_dur = self.dur_pred(h_text, text_mask, cond)
+        dur = torch.clamp(torch.ceil(torch.exp(log_dur) * length_scale), min=1.0) * text_mask.squeeze(1)
+        t_mel = int(dur.sum(dim=1).max().item())
+        mel_mask = torch.ones((b, 1, t_mel), device=device, dtype=torch.float32)
+
+        attn = generate_path(dur, text_mask.transpose(1, 2) * mel_mask)
+        if attn.dim() == 4:
+            attn = attn.squeeze(1)
+        mu_p_mel = torch.matmul(mu_p, attn) * mel_mask
+        logs_p_mel = torch.matmul(logs_p, attn) * mel_mask
+
+        z_p = (mu_p_mel + torch.randn_like(mu_p_mel) * torch.exp(logs_p_mel) * noise_scale) * mel_mask
+        zero_ctx = torch.zeros((b, self.cfg.d_model, t_mel), device=device, dtype=z_p.dtype)
+        z_q, _ = self.flow(z_p, mel_mask, zero_ctx, cond, reverse=True)
+        wav = self.decoder(z_q + self.dec_cond(cond).unsqueeze(-1)).squeeze(1)  # [B, T_wav]
+        return {"wav": wav, "attn": attn}
+
+
+class VITSE2EDataset(FrankensteinDataset):
+    """Расширение FrankensteinDataset, которое дополнительно отдаёт raw wav для сквозного обучения VITS."""
+
+    def __getitem__(self, idx: int) -> Dict:
+        item = super().__getitem__(idx)
+        r = self.rows[idx]
+        wav_path = self.root / r["wav"]
+        audio, _ = sf.read(str(wav_path), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        item["wav"] = torch.from_numpy(audio)
+        return item
+
+
+def collate_vits_batch(items) -> Dict[str, torch.Tensor]:
+    b = len(items)
+    max_t = max(x["phoneme_ids"].size(0) for x in items)
+    max_m = max(x["mel"].size(1) for x in items)
+    max_w = max(x["wav"].size(0) for x in items)
+    n_mels = items[0]["mel"].size(0)
+
+    pids = torch.full((b, max_t), PAD_ID, dtype=torch.long)
+    lids = torch.zeros((b, max_t), dtype=torch.long)
+    t_lens = torch.zeros(b, dtype=torch.long)
+    mels = torch.zeros((b, n_mels, max_m), dtype=torch.float32)
+    m_lens = torch.zeros(b, dtype=torch.long)
+    wavs = torch.zeros((b, max_w), dtype=torch.float32)
+    spks = torch.zeros(b, dtype=torch.long)
+    bws = torch.zeros(b, dtype=torch.long)
+
+    for i, x in enumerate(items):
+        tl = x["phoneme_ids"].size(0)
+        ml = x["mel"].size(1)
+        wl = x["wav"].size(0)
+        pids[i, :tl] = x["phoneme_ids"]
+        lids[i, :tl] = x["lang_ids"]
+        t_lens[i] = tl
+        mels[i, :, :ml] = x["mel"]
+        m_lens[i] = ml
+        wavs[i, :wl] = x["wav"]
+        spks[i] = x["speaker_id"]
+        bws[i] = x["bw_id"]
+
+    return {
+        "phoneme_ids": pids,
+        "lang_ids": lids,
+        "text_lengths": t_lens,
+        "target_mel": mels,
+        "mel_lengths": m_lens,
+        "wav": wavs,
+        "speaker_id": spks,
+        "bw_id": bws,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Обучение нативного E2E MuseumVITS на PyTorch 2.x")
+    ap.add_argument("--data-root", required=True)
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--model-name", default="")
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--segment-frames", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
+    ap.add_argument("--max-steps", type=int, default=50000)
+    ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--eval-every", type=int, default=1000)
+    args = ap.parse_args()
+
+    cfg = FrankensteinConfig()
+    data_root = Path(args.data_root)
+    ckpt_dir = Path(args.ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    train_ds = VITSE2EDataset(data_root / "train_manifest.jsonl", data_root, cfg)
+    val_ds = VITSE2EDataset(data_root / "val_manifest.jsonl", data_root, cfg)
+    active_speakers = sorted({int(r["speaker_id"]) for r in train_ds.rows})
+    m_name = args.model_name.strip() or ckpt_dir.name
+
+    model = MuseumVITS(cfg).to(device)
+    mpd = MultiPeriodDiscriminator().to(device)
+    msd = MultiScaleDiscriminator().to(device)
+    stft_loss_fn = MultiResolutionSTFTLoss().to(device)
+    mel_ext = CanonicalMelExtractor(cfg).to(device)
+
+    opt_g = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.8, 0.99))
+    opt_d = torch.optim.AdamW(list(mpd.parameters()) + list(msd.parameters()), lr=args.lr, betas=(0.8, 0.99))
+
+    tb = None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb = SummaryWriter(log_dir=str(ckpt_dir / "tb_logs"))
+    except Exception:
+        pass
+
+    step = 0
+    best_val = float("inf")
+    resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
+    if args.start_from != "fresh" and resume_p.exists():
+        ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+        model.load_state_dict(ck["model"])
+        if "mpd" in ck:
+            mpd.load_state_dict(ck["mpd"])
+            msd.load_state_dict(ck["msd"])
+        if "opt_g" in ck:
+            opt_g.load_state_dict(ck["opt_g"])
+            opt_d.load_state_dict(ck["opt_d"])
+        step = int(ck.get("step", 0))
+        best_val = float(ck.get("best_val", float("inf")))
+        print(f"[museum:vits] Продолжаем с шага {step} из {resume_p}")
+
+    while step < args.max_steps:
+        sampler = build_balanced_sampler(train_ds)
+        loader = DataLoader(
+            train_ds, batch_size=args.batch_size, sampler=sampler,
+            num_workers=2, pin_memory=(device.type == "cuda"),
+            collate_fn=collate_vits_batch, drop_last=(len(train_ds) >= args.batch_size),
+        )
+        for batch in loader:
+            if step >= args.max_steps:
+                break
+            model.train()
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            out = model.forward_train(**batch, segment_frames=args.segment_frames)
+            wav_real, wav_fake = out["wav_real"], out["wav_fake"]
+
+            # 1) Шаг дискриминатора
+            opt_d.zero_grad(set_to_none=True)
+            mpd_r, mpd_f, _, _ = mpd(wav_real, wav_fake.detach())
+            msd_r, msd_f, _, _ = msd(wav_real, wav_fake.detach())
+            loss_d = discriminator_loss(mpd_r, mpd_f) + discriminator_loss(msd_r, msd_f)
+            loss_d.backward()
+            torch.nn.utils.clip_grad_norm_(list(mpd.parameters()) + list(msd.parameters()), 5.0)
+            opt_d.step()
+
+            # 2) Шаг генератора VITS
+            opt_g.zero_grad(set_to_none=True)
+            mpd_r, mpd_f, fm_p_r, fm_p_f = mpd(wav_real, wav_fake)
+            msd_r, msd_f, fm_s_r, fm_s_f = msd(wav_real, wav_fake)
+            loss_adv = generator_loss(mpd_f) + generator_loss(msd_f)
+            loss_fm = feature_matching_loss(fm_p_r, fm_p_f) + feature_matching_loss(fm_s_r, fm_s_f)
+            mel_real_s = mel_ext(wav_real.squeeze(1))
+            mel_fake_s = mel_ext(wav_fake.squeeze(1))
+            t_min = min(mel_real_s.size(-1), mel_fake_s.size(-1))
+            loss_mel = F.l1_loss(mel_fake_s[..., :t_min], mel_real_s[..., :t_min])
+            loss_stft = stft_loss_fn(wav_real, wav_fake)
+
+            loss_g = loss_adv + 2.0 * loss_fm + 45.0 * loss_mel + 2.0 * loss_stft + out["kl_loss"] + out["dur_loss"]
+            loss_g.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt_g.step()
+
+            step += 1
+            if step % 50 == 0:
+                print(
+                    f"[vits шаг {step:06d}] g={float(loss_g):.3f} | d={float(loss_d):.3f} | "
+                    f"mel={float(loss_mel):.4f} | kl={float(out['kl_loss']):.4f} | dur={float(out['dur_loss']):.4f}"
+                )
+                if tb:
+                    tb.add_scalar("train/loss_g", float(loss_g), step)
+                    tb.add_scalar("train/loss_d", float(loss_d), step)
+                    tb.add_scalar("train/mel_loss", float(loss_mel), step)
+                    tb.add_scalar("train/kl_loss", float(out["kl_loss"]), step)
+
+            is_best = False
+            if step % args.eval_every == 0 and len(val_ds) > 0:
+                model.eval()
+                v_mels = []
+                with torch.no_grad():
+                    for vi in range(min(len(val_ds), 6)):
+                        vb = collate_vits_batch([val_ds[vi]])
+                        vb = {k: v.to(device) for k, v in vb.items()}
+                        vo = model.forward_train(**vb, segment_frames=args.segment_frames)
+                        mr = mel_ext(vo["wav_real"].squeeze(1))
+                        mf = mel_ext(vo["wav_fake"].squeeze(1))
+                        tm = min(mr.size(-1), mf.size(-1))
+                        v_mels.append(float(F.l1_loss(mf[..., :tm], mr[..., :tm]).item()))
+                mean_v = float(np.mean(v_mels))
+                is_best = mean_v < best_val
+                if is_best:
+                    best_val = mean_v
+                    print(f"[vits BEST VAL] val_mel={best_val:.4f} -> best_val.pt")
+                if tb:
+                    tb.add_scalar("val/loss", mean_v, step)
+                    try:
+                        s0 = val_ds[0]
+                        inf = model.infer(s0["phoneme_ids"].unsqueeze(0).to(device), speaker_id=int(s0["speaker_id"]))
+                        tb.add_audio("val/sample_audio", inf["wav"][0:1].cpu(), step, sample_rate=cfg.sample_rate)
+                    except Exception:
+                        pass
+
+            if step % args.save_every == 0 or is_best:
+                payload = {
+                    "step": step, "arch": "vits", "engine": "museum:vits",
+                    "model_name": m_name, "active_speakers": active_speakers,
+                    "best_val": best_val, "config": asdict(cfg),
+                    "model": model.state_dict(), "mpd": mpd.state_dict(), "msd": msd.state_dict(),
+                    "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(),
+                }
+                tmp = ckpt_dir / "latest.pt.tmp"
+                torch.save(payload, str(tmp))
+                tmp.replace(ckpt_dir / "latest.pt")
+                if is_best:
+                    torch.save(payload, str(ckpt_dir / "best_val.pt"))
+                if step % (args.save_every * 5) == 0:
+                    torch.save(payload, str(ckpt_dir / f"step_{step:07d}.pt"))
+                try:
+                    from museum_harness.model_registry import register_active_run
+                    drive_guess = ckpt_dir.parents[1] if ckpt_dir.parent.name == "museum_runs" else ckpt_dir.parent
+                    p_best = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
+                    register_active_run(
+                        drive_guess, "museum:vits", m_name, ckpt_dir, p_best,
+                        speaker_id=active_speakers[0] if active_speakers else 0,
+                        extra={"step": step, "active_speakers": active_speakers},
+                    )
+                except Exception:
+                    pass
+
+    if tb:
+        tb.close()
+    print(f"[ГОТОВО] museum:vits обучен до шага {step}.")
+
+
+if __name__ == "__main__":
+    main()

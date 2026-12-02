@@ -6,6 +6,7 @@ gan_vocoders.py — Чистые PyTorch 2.x реализации классич
 - Parallel WaveGAN (WaveNet-подобная дилатированная сеть из белого шума)
 """
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -213,6 +214,72 @@ class WaveGlowLiteGenerator(nn.Module):
         return torch.tanh(wav)
 
 
+class NSFHiFiGANGenerator(nn.Module):
+    """
+    NSF-HiFiGAN (Neural Source-Filter + HiFi-GAN): оценивает гармонический источник возбуждения
+    (F0 + обертоны) прямо из входного log_mel и подмешивает его в тракт апсемплинга, чтобы
+    убрать срыв фазы и хрипотцу на скачках высоты голоса. Полностью совместим с входом [B, 80, T] и ONNX!
+    """
+
+    def __init__(self, n_mels: int = 80, upsample_initial_channel: int = 256, n_harmonics: int = 8, sr: int = 22050, hop: int = 256):
+        super().__init__()
+        self.sr = sr
+        self.hop = hop
+        self.n_harmonics = n_harmonics
+        # Лёгкий предсказатель частоты основного тона и звонкости прямо из мела
+        self.f0_net = nn.Sequential(
+            nn.Conv1d(n_mels, 64, 3, padding=1),
+            nn.LeakyReLU(0.1),
+            nn.Conv1d(64, 64, 3, padding=1),
+            nn.LeakyReLU(0.1),
+            nn.Conv1d(64, 2, 1),  # [f0_norm, uv_logit]
+        )
+        self.harmonic_mix = nn.Linear(n_harmonics + 1, 1)
+        self.source_down = nn.Sequential(
+            nn.Conv1d(1, 32, kernel_size=15, stride=4, padding=7),
+            nn.LeakyReLU(0.1),
+            nn.Conv1d(32, 64, kernel_size=15, stride=4, padding=7),
+            nn.LeakyReLU(0.1),
+            nn.Conv1d(64, upsample_initial_channel, kernel_size=17, stride=16, padding=8),
+        )
+        self.hifigan = HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=upsample_initial_channel)
+
+    def _build_source(self, log_mel: torch.Tensor) -> torch.Tensor:
+        # log_mel: [B, 80, T]
+        b, _, t_mel = log_mel.shape
+        t_wav = t_mel * self.hop
+        pred = self.f0_net(log_mel)
+        # Диапазон 65..550 Гц
+        f0_hz = 65.0 + 485.0 * torch.sigmoid(pred[:, 0:1, :])
+        uv = torch.sigmoid(pred[:, 1:2, :])
+
+        f0_up = F.interpolate(f0_hz, size=t_wav, mode="linear", align_corners=False)  # [B, 1, T_wav]
+        uv_up = F.interpolate(uv, size=t_wav, mode="linear", align_corners=False)
+
+        rad = torch.cumsum(f0_up / float(self.sr), dim=-1) * (2.0 * math.pi)
+        harms = [torch.sin(rad * float(h)) for h in range(1, self.n_harmonics + 1)]
+        noise = torch.randn_like(f0_up) * 0.05
+        src_stack = torch.cat(harms + [noise], dim=1).transpose(1, 2)  # [B, T_wav, H+1]
+        exc = torch.tanh(self.harmonic_mix(src_stack)).transpose(1, 2)  # [B, 1, T_wav]
+        return exc * uv_up + noise * (1.0 - uv_up)
+
+    def forward(self, log_mel: torch.Tensor) -> torch.Tensor:
+        src = self._build_source(log_mel)  # [B, 1, T*256]
+        src_feat = self.source_down(src)   # [B, C, T]
+        x = self.hifigan.conv_pre(log_mel) + src_feat
+        for i, up in enumerate(self.hifigan.ups):
+            x = F.leaky_relu(x, 0.1)
+            x = up(x)
+            xs = None
+            for j in range(self.hifigan.num_kernels):
+                r = self.hifigan.resblocks[i * self.hifigan.num_kernels + j](x)
+                xs = r if xs is None else (xs + r)
+            x = xs / self.hifigan.num_kernels
+        x = F.leaky_relu(x)
+        x = self.hifigan.conv_post(x)
+        return torch.tanh(x)
+
+
 def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
     from .vocos_22k import Vocos22k
     arch = arch.lower()
@@ -222,6 +289,8 @@ def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
         return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=512)
     if arch == "hifigan_v2":
         return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=128)
+    if arch == "nsf_hifigan":
+        return NSFHiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=256)
     if arch == "melgan":
         return MelGANGenerator(n_mels=n_mels)
     if arch in ("pwg", "parallel_wavegan"):
@@ -230,4 +299,4 @@ def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
         return iSTFTNetGenerator(n_mels=n_mels)
     if arch == "waveglow":
         return WaveGlowLiteGenerator(n_mels=n_mels)
-    raise ValueError(f"Неизвестный вокодер: {arch}. Доступно: vocos, hifigan_v1, hifigan_v2, melgan, pwg, istftnet, waveglow")
+    raise ValueError(f"Неизвестный вокодер: {arch}. Доступно: vocos, hifigan_v1, hifigan_v2, nsf_hifigan, melgan, pwg, istftnet, waveglow")

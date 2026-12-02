@@ -20,6 +20,7 @@ from frankenstein_engine.vocoder_bridge import mel_to_wav_griffin_lim
 from museum_engines.dc_tts import DCTTS
 from museum_engines.tacotron2 import Tacotron2
 from museum_engines.forward_tacotron import ForwardTacotron
+from museum_engines.glow_tts import MuseumGlowTTS
 
 
 def build_acoustic_model(arch: str, cfg: FrankensteinConfig) -> torch.nn.Module:
@@ -30,12 +31,14 @@ def build_acoustic_model(arch: str, cfg: FrankensteinConfig) -> torch.nn.Module:
         return Tacotron2(cfg)
     if arch == "forward_tacotron":
         return ForwardTacotron(cfg)
-    raise ValueError(f"Неизвестная архитектура: {arch}. Доступно: dc_tts, tacotron2, forward_tacotron")
+    if arch == "glow_tts":
+        return MuseumGlowTTS(cfg)
+    raise ValueError(f"Неизвестная архитектура: {arch}. Доступно: dc_tts, tacotron2, forward_tacotron, glow_tts")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Обучение музейных акустических моделей на PyTorch 2.x")
-    ap.add_argument("--arch", required=True, choices=["dc_tts", "tacotron2", "forward_tacotron"])
+    ap.add_argument("--arch", required=True, choices=["dc_tts", "tacotron2", "forward_tacotron", "glow_tts"])
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--ckpt-dir", required=True)
     ap.add_argument("--model-name", default="")
@@ -172,6 +175,8 @@ def main():
                 tmp.replace(ckpt_dir / "latest.pt")
                 if is_best:
                     torch.save(payload, str(ckpt_dir / "best_val.pt"))
+                if step % (args.save_every * 5) == 0:
+                    torch.save(payload, str(ckpt_dir / f"step_{step:07d}.pt"))
                 try:
                     from museum_harness.model_registry import register_active_run
                     drive_guess = ckpt_dir.parents[1] if ckpt_dir.parent.name == "museum_runs" else ckpt_dir.parent

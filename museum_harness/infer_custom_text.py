@@ -274,7 +274,7 @@ def synth_single_universal(
         )
 
     eng = str(info.get("engine") or "frankenstein")
-    is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig")
+    is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig", "legacy:vits2", "museum:vits")
     voc = None if is_e2e else build_smart_vocoder_bridge(
         drive_dir, cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
     )
@@ -338,22 +338,43 @@ def synth_single_universal(
         sr = cfg.sample_rate
 
     elif eng.startswith("museum:"):
-        from museum_engines.train_acoustic import build_acoustic_model
         arch = eng.split(":", 1)[1]
         ck = torch.load(str(ckpt_file), map_location=dev, weights_only=False)
         m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
-        model = build_acoustic_model(arch, m_cfg).to(dev).eval()
-        model.load_state_dict(ck["model"])
         active_spks = resolve_active_speakers_from_ckpt(ck)
         if speaker_id is None:
             used_sid = active_spks[0] if active_spks else 0
-        with torch.no_grad():
-            out = model.infer(torch.tensor([pids], dtype=torch.long, device=dev), speaker_id=used_sid, bw_id=1)
-        pred_mel = out["mel"][0].cpu().numpy()
-        attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
-        retro_bin = getattr(model, "retro_cutoff_bin", None)
-        wav = voc.decode(pred_mel)
-        sr = m_cfg.sample_rate
+        if arch == "vits":
+            from museum_engines.vits_e2e import MuseumVITS
+            model = MuseumVITS(m_cfg).to(dev).eval()
+            model.load_state_dict(ck["model"])
+            with torch.no_grad():
+                out = model.infer(
+                    torch.tensor([pids], dtype=torch.long, device=dev),
+                    speaker_id=used_sid, bw_id=1,
+                    length_scale=length_scale, noise_scale=noise_scale,
+                )
+            wav = out["wav"][0].cpu().numpy()
+            attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
+            sr = m_cfg.sample_rate
+        else:
+            from museum_engines.train_acoustic import build_acoustic_model
+            model = build_acoustic_model(arch, m_cfg).to(dev).eval()
+            model.load_state_dict(ck["model"])
+            with torch.no_grad():
+                if arch == "glow_tts":
+                    out = model.infer(
+                        torch.tensor([pids], dtype=torch.long, device=dev),
+                        speaker_id=used_sid, bw_id=1,
+                        length_scale=length_scale, noise_scale=noise_scale,
+                    )
+                else:
+                    out = model.infer(torch.tensor([pids], dtype=torch.long, device=dev), speaker_id=used_sid, bw_id=1)
+            pred_mel = out["mel"][0].cpu().numpy()
+            attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
+            retro_bin = getattr(model, "retro_cutoff_bin", None)
+            wav = voc.decode(pred_mel)
+            sr = m_cfg.sample_rate
 
     elif eng == "piper":
         import io

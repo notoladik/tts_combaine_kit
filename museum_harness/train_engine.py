@@ -43,11 +43,14 @@ AVAILABLE_ENGINES = [
     "museum:dc_tts",
     "museum:tacotron2",
     "museum:forward_tacotron",
+    "museum:glow_tts",
+    "museum:vits",
     "vocoder:vocos",
     "vocoder:istftnet",
     "vocoder:waveglow",
     "vocoder:hifigan_v1",
     "vocoder:hifigan_v2",
+    "vocoder:nsf_hifigan",
     "vocoder:melgan",
     "vocoder:pwg",
     *[f"coqui:{k}" for k in MUSEUM_MODELS.keys()],
@@ -307,8 +310,20 @@ def run_legacy(repo_key: str, args):
         _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
     elif repo_key == "grad_tts":
         grad_sub = (repo_dir / "Grad-TTS") if (repo_dir / "Grad-TTS").exists() else repo_dir
-        (run_out / "train_grad.txt").write_text((cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
-        (run_out / "val_grad.txt").write_text((cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        tr_p = run_out / "train_grad.txt"
+        va_p = run_out / "val_grad.txt"
+        tr_p.write_text((cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        va_p.write_text((cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        params_py = grad_sub / "params.py"
+        if params_py.exists():
+            ptxt = params_py.read_text(encoding="utf-8", errors="ignore")
+            import re as _re
+            ptxt = _re.sub(r"train_filelist_path\s*=.*", f"train_filelist_path = r'{tr_p}'", ptxt)
+            ptxt = _re.sub(r"valid_filelist_path\s*=.*", f"valid_filelist_path = r'{va_p}'", ptxt)
+            ptxt = _re.sub(r"log_dir\s*=.*", f"log_dir = r'{run_out}'", ptxt)
+            ptxt = _re.sub(r"batch_size\s*=.*", f"batch_size = {min(args.batch_size, 16)}", ptxt)
+            ptxt = _re.sub(r"n_spks\s*=.*", "n_spks = 64", ptxt)
+            params_py.write_text(ptxt, encoding="utf-8")
         entry = "train_multi_speaker.py" if (grad_sub / "train_multi_speaker.py").exists() else "train.py"
         _run([sys.executable, entry], cwd=grad_sub)
     elif repo_key == "styletts2":
@@ -328,9 +343,11 @@ def run_legacy(repo_key: str, args):
         st_yaml.write_text(json.dumps(st_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         _run([sys.executable, "train_first.py", "--config_path", str(st_yaml)], cwd=repo_dir)
     elif repo_key == "forward_tacotron":
-        print(f"[INFO] Репо {repo_key} склонировано и пропатчено в {repo_dir}.")
-        print("Запусти препроцессинг и обучение внутри папки:")
-        print(f"  cd {repo_dir} && python3 preprocess.py && python3 train_forward.py")
+        if (repo_dir / "preprocess.py").exists() and (repo_dir / "train_forward.py").exists():
+            _run([sys.executable, "preprocess.py", "--path", str(ds_root)], cwd=repo_dir)
+            _run([sys.executable, "train_forward.py"], cwd=repo_dir)
+        else:
+            print(f"[INFO] Репо {repo_key} склонировано и пропатчено в {repo_dir}.")
     else:
         print(f"[LEGACY READY] Репозиторий {repo_key} склонирован и пропатчен в {repo_dir}.")
         print(f"Канонические списки IPA лежат в {cfg_out}, папка под веса на Диске: {run_out}")
@@ -338,11 +355,28 @@ def run_legacy(repo_key: str, args):
 
 def run_museum_acoustic(arch: str, args):
     run_out = Path(args.drive_dir) / "museum_runs" / f"museum_{arch}"
+    m_name = args.model_name.strip() if getattr(args, "model_name", "").strip() and not args.model_name.strip().lower().startswith("auto") else f"museum_{arch}"
+    if arch == "vits":
+        cmd = [
+            sys.executable, "-m", "museum_engines.vits_e2e",
+            "--data-root", args.data_root,
+            "--ckpt-dir", str(run_out),
+            "--model-name", m_name,
+            "--batch-size", str(min(args.batch_size, 16)),
+            "--lr", str(args.lr),
+            "--start-from", args.start_from,
+            "--max-steps", str(args.max_steps),
+            "--save-every", str(args.save_every),
+            "--eval-every", str(args.eval_every),
+        ]
+        _run(cmd)
+        return
     cmd = [
         sys.executable, "-m", "museum_engines.train_acoustic",
         "--arch", arch,
         "--data-root", args.data_root,
         "--ckpt-dir", str(run_out),
+        "--model-name", m_name,
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(args.lr),
         "--start-from", args.start_from,

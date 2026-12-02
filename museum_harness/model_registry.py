@@ -90,7 +90,7 @@ def inspect_pt_light(pt_path: Path) -> Dict[str, Any]:
             raw_arch = ck.get("arch") or ""
             if raw_eng:
                 info["engine"] = raw_eng
-            elif raw_arch in ("dc_tts", "tacotron2", "forward_tacotron"):
+            elif raw_arch in ("dc_tts", "tacotron2", "forward_tacotron", "glow_tts", "vits"):
                 info["engine"] = f"museum:{raw_arch}"
             elif "finetune_speaker_id" in ck or pt_path.name.startswith("finetune_"):
                 info["engine"] = "frankenstein_finetune"

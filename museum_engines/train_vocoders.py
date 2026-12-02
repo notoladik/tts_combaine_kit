@@ -48,7 +48,7 @@ def export_vocoder_onnx(gen: torch.nn.Module, onnx_out: Path, n_mels: int = 80):
 
 def main():
     ap = argparse.ArgumentParser(description="Обучение вокодеров музея (Vocos / HiFi-GAN / MelGAN / PWG / iSTFTNet / WaveGlow)")
-    ap.add_argument("--arch", default="vocos", choices=["vocos", "hifigan_v1", "hifigan_v2", "melgan", "pwg", "istftnet", "waveglow"])
+    ap.add_argument("--arch", default="vocos", choices=["vocos", "hifigan_v1", "hifigan_v2", "nsf_hifigan", "melgan", "pwg", "istftnet", "waveglow"])
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--onnx-out", default="", help="Куда экспортировать итоговый .onnx (по умолчанию <out-dir>/<arch>.onnx)")
