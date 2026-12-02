@@ -110,20 +110,46 @@ def build_coqui_vocoder_config(voc_key: str, dataset_root: str, output_root: str
     }
 
 
-def _collect_dataset_chars_and_speakers(dataset_root: str):
+def ensure_coqui_metadata(dataset_root: str) -> Path:
     ds_path = Path(dataset_root)
     meta = ds_path / "metadata_coqui.csv"
+    if meta.exists():
+        first = meta.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+        if first and first[0].strip().startswith("audio_file|text"):
+            return meta
+    rows = []
+    for mf_name in ("train_manifest.jsonl", "val_manifest.jsonl"):
+        mf = ds_path / mf_name
+        if mf.exists():
+            for line in mf.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+    if rows:
+        lines = ["audio_file|text|speaker_name"]
+        for r in rows:
+            txt_clean = str(r.get("text", "")).replace("+", "").replace("|", " ").strip()
+            spk_n = str(r.get("speaker_name", f"spk{r.get('speaker_id', 0)}")).replace("|", "_").strip()
+            lines.append(f"{r['wav']}|{txt_clean}|{spk_n}")
+        meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return meta
+
+
+def _collect_dataset_chars_and_speakers(dataset_root: str):
+    ds_path = Path(dataset_root)
+    meta = ensure_coqui_metadata(dataset_root)
     chars_set = set()
     speakers = set()
     if meta.exists():
-        for line in meta.read_text(encoding="utf-8").splitlines():
+        for idx, line in enumerate(meta.read_text(encoding="utf-8").splitlines()):
+            if idx == 0 and line.strip().startswith("audio_file|text"):
+                continue
             parts = line.split("|")
             if len(parts) >= 3:
                 chars_set.update(parts[1])
                 speakers.add(parts[2].strip())
     if not chars_set:
         chars_set.update(ch for ch in VOCAB_SYMBOLS if len(ch) == 1)
-    for bad in ("_", "~", "^", "#"):
+    for bad in ("_", "~", "^", "#", " ", "!", ",", ".", "?", "-", ":"):
         chars_set.discard(bad)
     return "".join(sorted(chars_set)), sorted(speakers)
 

@@ -233,10 +233,12 @@ def main():
 
         train_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in train_rows) + "\n").encode("utf-8")
         val_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in val_rows) + "\n").encode("utf-8")
-        coqui_bytes = ("\n".join(
-            f"{Path(r['wav']).stem}|{r['text'].replace('+', '')}|{r['phonemes']}|{r.get('speaker_name', 'spk' + str(r['speaker_id']))}"
-            for r in train_rows + val_rows
-        ) + "\n").encode("utf-8")
+        coqui_lines = ["audio_file|text|speaker_name"]
+        for r in train_rows + val_rows:
+            txt_clean = str(r.get("text", "")).replace("+", "").replace("|", " ").strip()
+            spk_n = str(r.get("speaker_name", f"spk{r.get('speaker_id', 0)}")).replace("|", "_").strip()
+            coqui_lines.append(f"{r['wav']}|{txt_clean}|{spk_n}")
+        coqui_bytes = ("\n".join(coqui_lines) + "\n").encode("utf-8")
         spk_bytes = json.dumps(speakers_meta, ensure_ascii=False, indent=2).encode("utf-8")
 
         add_bytes_to_tar(tar, "dataset/train_manifest.jsonl", train_bytes)

@@ -378,10 +378,12 @@ def prepare_colab_dataset(
                 json.dumps(last_uploaded_meta, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
-        (ds_dir / "metadata_coqui.csv").write_text(
-            "\n".join(f"{r['wav']}|{r['phonemes']}|{r.get('speaker_name', 'spk')}" for r in train_rows + val_rows) + "\n",
-            encoding="utf-8",
-        )
+        coqui_lines = ["audio_file|text|speaker_name"]
+        for r in train_rows + val_rows:
+            txt_clean = str(r.get("text", "")).replace("+", "").replace("|", " ").strip()
+            spk_n = str(r.get("speaker_name", f"spk{r.get('speaker_id', 0)}")).replace("|", "_").strip()
+            coqui_lines.append(f"{r['wav']}|{txt_clean}|{spk_n}")
+        (ds_dir / "metadata_coqui.csv").write_text("\n".join(coqui_lines) + "\n", encoding="utf-8")
         shutil.rmtree(dl_tmp, ignore_errors=True)
         shutil.rmtree(unp_tmp, ignore_errors=True)
 
