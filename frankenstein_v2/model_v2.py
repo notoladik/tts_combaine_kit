@@ -125,7 +125,7 @@ class FrankensteinTTSv2(nn.Module):
             style_ref, spk_logits = self.ref_style_enc(
                 target_mel, ref_mask=frame_mask, grl_lambda=self.cfg.style_grl_lambda
             )
-            loss_style_align = F.mse_loss(style_ref, style_tbl.detach())
+            loss_style_align = F.mse_loss(style_tbl, style_ref.detach())
             if spk_logits is not None:
                 loss_style_grl = F.cross_entropy(spk_logits, speaker_id)
             style_vec = style_ref
@@ -216,6 +216,8 @@ class FrankensteinTTSv2(nn.Module):
         whisper_levels: Optional[torch.Tensor] = None,
         breath_flags: Optional[torch.Tensor] = None,
         whisper_level: float = 0.0,
+        init_mel: Optional[torch.Tensor] = None,
+        init_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -262,8 +264,6 @@ class FrankensteinTTSv2(nn.Module):
             wl = base_w if wl is None else torch.clamp(wl + base_w, max=1.0)
         if wl is not None:
             wl = torch.clamp(wl, 0.0, 1.0)
-            energy = energy * (1.0 - 0.75 * wl)
-            f0_semi = f0_semi * (1.0 - 0.90 * wl)
 
         bf = None
         if breath_flags is not None:
@@ -271,8 +271,17 @@ class FrankensteinTTSv2(nn.Module):
             if bf.dim() == 1:
                 bf = bf.unsqueeze(0).expand(b, -1)
             bf = torch.clamp(bf, 0.0, 1.0)
-            energy = energy - 3.5 * bf
+
+        # Apply pitch offsets first, then enforce whisper/breath voicing rules.
+        f0_semi = f0_semi + float(pitch_shift_semitones)
+        if pitch_deltas is not None:
+            f0_semi = f0_semi + pitch_deltas.to(device)
+        if bf is not None:
             f0_semi = f0_semi * (1.0 - bf)
+        if wl is not None:
+            f0_semi = f0_semi * (1.0 - 0.90 * wl)
+        if wl is not None or bf is not None:
+            energy = energy - 2.5 * (wl if wl is not None else 0.0) - 3.5 * (bf if bf is not None else 0.0)
 
         d_noise = self.cfg.dur_noise_default if dur_noise is None else float(dur_noise)
         log_dur = self.variance.sample_log_dur(mu_dur, log_std_dur, dur_noise=d_noise)
@@ -293,13 +302,15 @@ class FrankensteinTTSv2(nn.Module):
         mel_lengths = torch.clamp(durations.sum(dim=1), min=1)
         max_mel_len = int(mel_lengths.max().item())
 
-        f0_mod = (f0_semi + float(pitch_shift_semitones)) * text_mask.squeeze(1)
-        if pitch_deltas is not None:
-            f0_mod = (f0_mod + pitch_deltas.to(device)) * text_mask.squeeze(1)
+        f0_mod = f0_semi * text_mask.squeeze(1)
 
         frame_mask = sequence_mask(mel_lengths, max_mel_len).unsqueeze(1)
         attn_mask = text_mask.unsqueeze(-1) * frame_mask.unsqueeze(2)
         attn = generate_path(durations, attn_mask.squeeze(1))
+
+        wl_f = None
+        if wl is not None:
+            wl_f = torch.bmm(wl.unsqueeze(1), attn).squeeze(1).clamp(0.0, 1.0) * frame_mask.squeeze(1)
 
         h_enriched = self.variance.enrich(h_text, f0_mod, energy, text_mask)
         h_frame = self.frame_proj(torch.matmul(h_enriched, attn)) * frame_mask
@@ -312,14 +323,14 @@ class FrankensteinTTSv2(nn.Module):
             n_steps=n_timesteps or self.cfg.cfm_steps_default,
             cfg_scale=self.cfg.cfg_scale_default if cfg_scale is None else float(cfg_scale),
             solver=solver,
+            init_mel=init_mel,
+            init_mask=init_mask,
         )
-        # Шёпот сушит верх спектра — глушим высокие каналы мела
-        if wl is not None and float(wl.max()) > 0.01:
-            lv = float(wl.max())
-            hi = int(self.cfg.n_mels * 0.55)
-            damp = torch.zeros(1, self.cfg.n_mels, 1, device=device, dtype=mel.dtype)
-            damp[:, hi:, :] = 1.0
-            mel = mel - 1.2 * lv * damp
+        # Whisper weakens lower harmonics locally over the aligned phoneme frames.
+        if wl_f is not None and float(wl_f.max()) > 0.01:
+            low = max(1, self.cfg.n_mels // 4)
+            mel = mel.clone()
+            mel[:, :low, :] = mel[:, :low, :] - 1.2 * wl_f.unsqueeze(1).to(mel.dtype)
 
         return {
             "mel": mel,

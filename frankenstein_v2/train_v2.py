@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+train_v2.py — Обучение и LoRA-файнтюн FrankensteinTTS v2 (OT-CFM + RoPE + Stochastic Duration).
+Поддерживает выборочные аудио-профили (22k_80mel / 24k_100mel / 44k_128mel), AMP, cosine LR decay,
+валидацию (best_val.pt), шаговые снимки (step_XXXXXX.pt) и безопасный LoRA-файнтюн.
+"""
+
+import argparse
+import math
+import os
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, Optional
+
+import torch
+from torch.utils.data import DataLoader
+
+from .config_v2 import AUDIO_PROFILES, FrankensteinV2Config
+from .dataset_v2 import FrankensteinV2Dataset, collate_v2
+from .model_v2 import FrankensteinTTSv2
+
+
+def _atomic_save(payload: Dict, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with tmp_path.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _compute_lr(base_lr: float, step: int, max_steps: int, warmup_steps: int) -> float:
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    denom = max(1, max_steps - warmup_steps)
+    progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
+    min_lr = base_lr * 0.05
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+@torch.no_grad()
+def _evaluate(model: FrankensteinTTSv2, val_loader: DataLoader, device: torch.device, use_amp: bool) -> float:
+    model.eval()
+    total = 0.0
+    n = 0
+    for batch in val_loader:
+        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            out = model.forward_train(**batch, use_ref_style_prob=0.5, inpaint_prob=0.0)
+        total += float(out["loss"].item())
+        n += 1
+        if n >= 16:
+            break
+    model.train()
+    return total / max(1, n)
+
+
+def _setup_lora_finetune(model: FrankensteinTTSv2, lora_r: int, target_spk: int, donor_spk: int) -> int:
+    model.cfg.lora_rank = int(lora_r)
+    return model.enable_lora_finetune(new_speaker_id=target_spk, donor_speaker_id=donor_spk)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Обучение / LoRA-файнтюн FrankensteinTTS v2")
+    ap.add_argument("--data-root", required=True, help="Папка с train_manifest.jsonl и val_manifest.jsonl")
+    ap.add_argument("--ckpt-dir", required=True, help="Папка для сохранения чекпоинтов")
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=list(AUDIO_PROFILES.keys()))
+    ap.add_argument("--model-name", default="frankenstein_v2")
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--max-steps", type=int, default=50000)
+    ap.add_argument("--warmup-steps", type=int, default=2000)
+    ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
+    ap.add_argument("--base-ckpt", default="", help="Базовый чекпоинт v2 для LoRA-файнтюна")
+    ap.add_argument("--finetune-lora", action="store_true", help="Включить LoRA-файнтюн с заморозкой энкодера")
+    ap.add_argument("--lora-r", type=int, default=8)
+    ap.add_argument("--target-speaker-id", type=int, default=5)
+    ap.add_argument("--donor-speaker-id", type=int, default=0)
+    ap.add_argument("--num-workers", type=int, default=2)
+    ap.add_argument("--no-amp", action="store_true")
+    args = ap.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = (device.type == "cuda") and (not args.no_amp)
+
+    data_root = Path(args.data_root)
+    ckpt_dir = Path(args.ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = FrankensteinV2Config(audio_profile=args.audio_profile)
+    model = FrankensteinTTSv2(cfg).to(device)
+
+    step = 0
+    best_val = float("inf")
+    resume_opt_state: Optional[Dict] = None
+
+    if args.finetune_lora:
+        base_p = Path(args.base_ckpt) if args.base_ckpt else (ckpt_dir / "best_val.pt")
+        if not base_p.is_file() and (ckpt_dir / "latest.pt").is_file():
+            base_p = ckpt_dir / "latest.pt"
+        if base_p.is_file():
+            ck = torch.load(str(base_p), map_location="cpu", weights_only=False)
+            if isinstance(ck.get("config"), dict) and ck["config"].get("audio_profile"):
+                cfg = FrankensteinV2Config(**ck["config"])
+                model = FrankensteinTTSv2(cfg).to(device)
+            model.load_state_dict(ck["model"], strict=False)
+            print(f"[v2 LoRA] Загружена база: {base_p.name}")
+        n_lora = _setup_lora_finetune(model, args.lora_r, args.target_speaker_id, args.donor_speaker_id)
+        trainable_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total_n = sum(p.numel() for p in model.parameters())
+        print(f"[v2 LoRA] Обучаемых параметров (enable_lora_finetune={n_lora}): {trainable_n}/{total_n}")
+    elif args.start_from != "fresh":
+        cand = ckpt_dir / ("best_val.pt" if args.start_from == "best_val" else "latest.pt")
+        if cand.is_file():
+            ck = torch.load(str(cand), map_location="cpu", weights_only=False)
+            if isinstance(ck.get("config"), dict) and ck["config"].get("audio_profile"):
+                cfg = FrankensteinV2Config(**ck["config"])
+                model = FrankensteinTTSv2(cfg).to(device)
+            model.load_state_dict(ck["model"], strict=False)
+            step = int(ck.get("step", 0))
+            best_val = float(ck.get("best_val", float("inf")))
+            resume_opt_state = ck.get("optimizer")
+            print(f"[v2 RESUME] Продолжаем с {cand.name} (step={step}, best_val={best_val:.4f})")
+
+    train_ds = FrankensteinV2Dataset(data_root / "train_manifest.jsonl", data_root, cfg)
+    val_mf = data_root / "val_manifest.jsonl"
+    val_ds = FrankensteinV2Dataset(val_mf, data_root, cfg) if val_mf.is_file() else None
+
+    if len(train_ds) == 0:
+        raise RuntimeError(f"Пустой train_manifest.jsonl в {data_root}")
+
+    active_speakers = sorted({int(r.get("speaker_id", 0)) for r in train_ds.rows})
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=min(args.batch_size, len(train_ds)),
+        shuffle=True,
+        num_workers=args.num_workers,
+        collate_fn=collate_v2,
+        pin_memory=(device.type == "cuda"),
+        drop_last=False,
+    )
+    val_loader = (
+        DataLoader(val_ds, batch_size=min(8, len(val_ds)), shuffle=False, num_workers=0, collate_fn=collate_v2)
+        if val_ds is not None and len(val_ds) > 0
+        else None
+    )
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
+    if resume_opt_state is not None:
+        try:
+            optimizer.load_state_dict(resume_opt_state)
+        except Exception:
+            pass
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    tb = None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb = SummaryWriter(log_dir=str(ckpt_dir / "tb_logs"))
+    except Exception:
+        pass
+
+    print(
+        f"[v2 START] model={args.model_name} | profile={cfg.audio_profile} "
+        f"({cfg.sample_rate} Гц, {cfg.n_mels} mel) | samples={len(train_ds)} | device={device.type}"
+    )
+
+    def _build_payload(include_opt: bool) -> Dict:
+        payload = {
+            "version": 2,
+            "model_name": args.model_name,
+            "step": step,
+            "best_val": best_val,
+            "config": asdict(cfg),
+            "active_speakers": active_speakers,
+            "is_lora": bool(args.finetune_lora),
+            "lora_r": int(args.lora_r) if args.finetune_lora else 0,
+            "model": model.state_dict(),
+        }
+        if include_opt:
+            payload["optimizer"] = optimizer.state_dict()
+        return payload
+
+    model.train()
+    while step < args.max_steps:
+        for batch in train_loader:
+            if step >= args.max_steps:
+                break
+            cur_lr = _compute_lr(args.lr, step, args.max_steps, args.warmup_steps)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                out = model.forward_train(**batch)
+                loss = out["loss"]
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, 2.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            step += 1
+
+            if step % 50 == 0 or step == 1 or step == args.max_steps:
+                print(
+                    f"[v2 {args.model_name} | шаг {step:06d}/{args.max_steps}] "
+                    f"loss={float(loss.item()):.4f} | cfm={float(out['cfm'].item()):.4f} | "
+                    f"dur={float(out['dur'].item()):.4f} | lr={cur_lr:.2e}"
+                )
+                if tb is not None:
+                    tb.add_scalar("train/loss", float(loss.item()), step)
+                    tb.add_scalar("train/cfm", float(out["cfm"].item()), step)
+                    tb.add_scalar("train/dur", float(out["dur"].item()), step)
+                    tb.add_scalar("train/style_grl", float(out["style_grl"].item()), step)
+                    tb.add_scalar("train/lr", cur_lr, step)
+
+            if val_loader is not None and (step % args.eval_every == 0 or step == args.max_steps):
+                v_loss = _evaluate(model, val_loader, device, use_amp)
+                tag = ""
+                if v_loss < best_val:
+                    best_val = v_loss
+                    _atomic_save(_build_payload(include_opt=False), ckpt_dir / "best_val.pt")
+                    tag = " [NEW BEST -> best_val.pt]"
+                print(f"[v2 VAL | шаг {step:06d}] val_loss={v_loss:.4f} (best={best_val:.4f}){tag}")
+                if tb is not None:
+                    tb.add_scalar("val/loss", v_loss, step)
+
+            if step % args.save_every == 0 or step == args.max_steps:
+                _atomic_save(_build_payload(include_opt=True), ckpt_dir / "latest.pt")
+                _atomic_save(_build_payload(include_opt=False), ckpt_dir / f"step_{step:06d}.pt")
+
+    if tb is not None:
+        tb.close()
+    print(f"[v2 DONE] Обучение завершено на шаге {step}. Чекпоинты в {ckpt_dir}")
+
+
+if __name__ == "__main__":
+    main()

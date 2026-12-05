@@ -11,6 +11,7 @@ frankenstein_v2 — Прототип и наработки архитектур�
 """
 
 from .config_v2 import AUDIO_PROFILES, FrankensteinV2Config, VOCAB_V2_SYMBOLS, SYMBOL_TO_ID_V2
+from .dataset_v2 import CanonicalMelExtractorV2, FrankensteinV2Dataset, collate_v2
 from .frontend_v2 import text_to_v2_inputs
 from .model_v2 import FrankensteinTTSv2
 
@@ -19,6 +20,9 @@ __all__ = [
     "FrankensteinV2Config",
     "VOCAB_V2_SYMBOLS",
     "SYMBOL_TO_ID_V2",
+    "CanonicalMelExtractorV2",
+    "FrankensteinV2Dataset",
+    "collate_v2",
     "text_to_v2_inputs",
     "FrankensteinTTSv2",
 ]
