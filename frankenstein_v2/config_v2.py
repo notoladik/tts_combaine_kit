@@ -1,0 +1,110 @@
+# -*- coding: utf-8 -*-
+"""
+config_v2.py — Конфигурация FrankensteinTTS v2 с выбираемыми аудио-профилями
+и обратно-совместимым словарём фонем поверх v1 (140 токенов).
+"""
+
+from dataclasses import dataclass, field
+from typing import Dict
+from frankenstein_engine.config import VOCAB_SYMBOLS
+
+
+AUDIO_PROFILES: Dict[str, Dict[str, float | int]] = {
+    # Стандарт по умолчанию: полная совместимость со всеми вокодерами Vocoders Lab и BigVGAN v2
+    "22k_80mel": {
+        "sample_rate": 22050,
+        "n_fft": 1024,
+        "win_length": 1024,
+        "hop_length": 256,
+        "n_mels": 80,
+        "fmin": 0.0,
+        "fmax": 11025.0,
+    },
+    # Повышенная чёткость шипящих и воздуха (требует вокодер под 24k / 100 mel)
+    "24k_100mel": {
+        "sample_rate": 24000,
+        "n_fft": 1024,
+        "win_length": 1024,
+        "hop_length": 256,
+        "n_mels": 100,
+        "fmin": 0.0,
+        "fmax": 12000.0,
+    },
+    # HD-профиль (под высокочастотные вокодеры)
+    "44k_128mel": {
+        "sample_rate": 44100,
+        "n_fft": 2048,
+        "win_length": 2048,
+        "hop_length": 512,
+        "n_mels": 128,
+        "fmin": 0.0,
+        "fmax": 22050.0,
+    },
+}
+
+
+# Наследуем все 140 позиций v1, заменяя первые резервные ячейки <res_00..03> на маркеры экспрессии v2
+VOCAB_V2_SYMBOLS = list(VOCAB_SYMBOLS)
+_V2_EXTRA = ["<EXC>", "<EMPH>", "<WHISP>", "<PAUSE>"]
+for _idx, _tok in enumerate(_V2_EXTRA):
+    res_name = f"<res_{_idx:02d}>"
+    if res_name in VOCAB_V2_SYMBOLS:
+        VOCAB_V2_SYMBOLS[VOCAB_V2_SYMBOLS.index(res_name)] = _tok
+
+SYMBOL_TO_ID_V2 = {s: i for i, s in enumerate(VOCAB_V2_SYMBOLS)}
+ID_TO_SYMBOL_V2 = {i: s for i, s in enumerate(VOCAB_V2_SYMBOLS)}
+
+
+@dataclass
+class FrankensteinV2Config:
+    # Выборочный аудио-профиль (фиксируется на этапе обучения базы)
+    audio_profile: str = "22k_80mel"
+    sample_rate: int = 22050
+    n_fft: int = 1024
+    win_length: int = 1024
+    hop_length: int = 256
+    n_mels: int = 80
+    fmin: float = 0.0
+    fmax: float = 11025.0
+
+    # Словарь и таблица голосов / стилей (убраны bw_emb и костыли 16 кГц)
+    vocab_size: int = 140
+    n_speakers: int = 128
+    n_langs: int = 8
+
+    # Расширенный энкодер с RoPE + SwiGLU
+    d_model: int = 256
+    spk_emb_dim: int = 256
+    style_dim: int = 128
+    n_heads: int = 4
+    enc_layers: int = 6
+    enc_kernel_size: int = 5
+    enc_dropout: float = 0.1
+
+    # Стохастическая длительность и стиль
+    dur_noise_default: float = 0.6
+    ref_style_channels: int = 128
+
+    # OT-CFM декодер (Conditional Flow Matching)
+    cfm_channels: int = 256
+    cfm_layers: int = 4
+    cfm_kernel_size: int = 5
+    cfm_steps_default: int = 8
+    cfg_dropout: float = 0.1
+    cfg_scale_default: float = 1.4
+    sigma_min: float = 1e-4
+
+    # Безопасный файнтюн коротких голосов
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+
+    def __post_init__(self):
+        if self.audio_profile in AUDIO_PROFILES:
+            prof = AUDIO_PROFILES[self.audio_profile]
+            self.sample_rate = int(prof["sample_rate"])
+            self.n_fft = int(prof["n_fft"])
+            self.win_length = int(prof["win_length"])
+            self.hop_length = int(prof["hop_length"])
+            self.n_mels = int(prof["n_mels"])
+            self.fmin = float(prof["fmin"])
+            self.fmax = float(prof["fmax"])

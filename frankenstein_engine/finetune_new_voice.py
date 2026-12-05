@@ -293,9 +293,10 @@ def main():
             p.requires_grad = False
         step = int(ckpt.get("step", 0))
 
+    safe_prosody = target_slot if target_slot < cfg.n_prosodies else (donor_slot if donor_slot < cfg.n_prosodies else 0)
     for r in ds.rows:
         r["speaker_id"] = target_slot
-        r["prosody_id"] = target_slot
+        r["prosody_id"] = safe_prosody
         r["bw_id"] = 1
 
     # Детерминированное разбиение на train / val для честного отлова овертрена (*_best_val.pt)

@@ -87,7 +87,7 @@ class FrankensteinDataset(Dataset):
             spk = int(row.get("speaker_id", 0))
             row["speaker_id"] = spk
             row["prosody_id"] = int(row.get("prosody_id", spk if spk < self.cfg.n_prosodies else 0))
-            row["bw_id"] = int(row.get("bw_id", 1 if spk == 0 else 0))
+            row["bw_id"] = int(row.get("bw_id", 1))
             self.rows.append(row)
 
     def __len__(self) -> int:

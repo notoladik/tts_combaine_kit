@@ -9,6 +9,7 @@ infer_custom_text.py — Универсальный инференс ЛЮБОГ�
 import argparse
 import html
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,23 +34,188 @@ from museum_harness.model_registry import (
 from museum_harness.render_blind_matrix_html import render_mel_png_base64
 
 
+_ACCENTOR_CACHE = None
+
+
+def _preserve_user_yo(orig_text: str, stressed_text: str) -> str:
+    """Возвращает исходные буквы `е`/`ё` пользователя, сохраняя расставленные silero-stress плюсы `+`."""
+    orig_words = list(re.finditer(r"[А-Яа-яЁё]+", orig_text))
+    acc_words = list(re.finditer(r"[А-Яа-яЁё\+]+", stressed_text))
+    if len(orig_words) != len(acc_words):
+        return stressed_text
+
+    out_parts = []
+    pos = 0
+    for ow_m, aw_m in zip(orig_words, acc_words):
+        out_parts.append(stressed_text[pos:aw_m.start()])
+        ow = ow_m.group(0)
+        aw = aw_m.group(0)
+        plain_aw = aw.replace("+", "")
+        if len(ow) == len(plain_aw) and ow.lower().replace("ё", "е") == plain_aw.lower().replace("ё", "е"):
+            rebuilt = []
+            k = 0
+            for ch in aw:
+                if ch == "+":
+                    rebuilt.append("+")
+                else:
+                    rebuilt.append(ow[k])
+                    k += 1
+            out_parts.append("".join(rebuilt))
+        else:
+            out_parts.append(aw)
+        pos = aw_m.end()
+    out_parts.append(stressed_text[pos:])
+    return "".join(out_parts)
+
+
 def maybe_auto_stress(text: str) -> str:
-    """Если пользователь не поставил ударения `+` вручную, пробуем расставить их через silero-stress."""
+    """Если пользователь не поставил `+` вручную, ставит ударения через silero-stress, не переписывая `е`/`ё`."""
+    global _ACCENTOR_CACHE
     text = text.strip()
     if not text or "+" in text:
         return text
     try:
-        from silero_stress import load_accentor
-        acc = load_accentor()
-        return acc(text)
+        if _ACCENTOR_CACHE is None:
+            from silero_stress import load_accentor
+            _ACCENTOR_CACHE = load_accentor()
+        stressed = _ACCENTOR_CACHE(text)
+        return _preserve_user_yo(text, stressed)
     except Exception:
         return text
+
+
+def build_random_speaker_weights(active_speakers: List[int], seed: Optional[int] = None) -> Tuple[Dict[int, float], str]:
+    """Генерирует воспроизводимый случайный микс по активным слотам и возвращает (веса, строковый рецепт)."""
+    pool = sorted({int(s) for s in (active_speakers or [0, 1])})
+    if len(pool) == 1:
+        sid = pool[0]
+        return {sid: 1.0}, f"{sid}:1.00"
+    rng = np.random.default_rng(seed)
+    k = min(len(pool), int(rng.integers(2, min(4, len(pool)) + 1)))
+    chosen = sorted(int(x) for x in rng.choice(pool, size=k, replace=False))
+    raw_w = rng.dirichlet(np.ones(k, dtype=np.float64) * 1.4)
+    # Небольшой контраст от среднего для более выразительного уникального тембра
+    weights = {sid: round(float(w), 3) for sid, w in zip(chosen, raw_w)}
+    recipe = " ".join(f"{sid}:{w:.3f}" for sid, w in weights.items())
+    return weights, recipe
+
+
+_PAUSE_TAG_RE = re.compile(
+    r"(<\s*pause\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|мс|с)?\s*/?\s*>|<\s*break\s+time\s*=\s*[\"']([0-9]+(?:\.[0-9]+)?)(ms|s)[\"']\s*/?\s*>)",
+    flags=re.IGNORECASE,
+)
+_PROSODY_TAG_RE = re.compile(
+    r"<\s*prosody\b([^>]*)>(.*?)<\s*/\s*prosody\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_EMPH_STAR_RE = re.compile(r"\*([^\*]+)\*")
+
+
+def parse_mini_ssml_segments(
+    raw_text: str,
+    base_length_scale: float = 1.0,
+    base_pitch_shift: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """
+    Разбирает мини-SSML теги в тексте:
+    - <pause=300ms> / <pause=0.5s> / <break time="300ms"/> -> пауза тишины;
+    - <prosody rate="0.85" pitch="+2">текст</prosody> -> локальный сдвиг темпа и высоты тона;
+    - *слово* -> лёгкое выделение интонации (+1.2 полутона и чуть медленнее).
+    Возвращает список сегментов: {"type": "pause", "ms": ...} или {"type": "speech", "text": ..., "length_scale": ..., "pitch_shift": ...}.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+
+    def _split_emph(chunk_txt: str, cur_len_scale: float, cur_pitch: float) -> List[Dict[str, Any]]:
+        if "*" not in chunk_txt:
+            return [{"type": "speech", "text": chunk_txt, "length_scale": cur_len_scale, "pitch_shift": cur_pitch}]
+        out_e: List[Dict[str, Any]] = []
+        p_e = 0
+        for em in _EMPH_STAR_RE.finditer(chunk_txt):
+            bef = chunk_txt[p_e:em.start()].strip()
+            if bef:
+                out_e.append({"type": "speech", "text": bef, "length_scale": cur_len_scale, "pitch_shift": cur_pitch})
+            word = em.group(1).strip()
+            if word:
+                out_e.append({"type": "speech", "text": word, "length_scale": cur_len_scale * 1.10, "pitch_shift": cur_pitch + 1.2})
+            p_e = em.end()
+        tail_e = chunk_txt[p_e:].strip()
+        if tail_e:
+            out_e.append({"type": "speech", "text": tail_e, "length_scale": cur_len_scale, "pitch_shift": cur_pitch})
+        return out_e
+
+    def _split_pauses(chunk: str, cur_len_scale: float, cur_pitch: float) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        pos = 0
+        for m in _PAUSE_TAG_RE.finditer(chunk):
+            before = chunk[pos:m.start()].strip()
+            if before:
+                out.extend(_split_emph(before, cur_len_scale, cur_pitch))
+            val_str = m.group(2) or m.group(4) or "250"
+            unit = (m.group(3) or m.group(5) or "ms").lower()
+            val = float(val_str)
+            ms = val * 1000.0 if unit in ("s", "с") else val
+            out.append({"type": "pause", "ms": max(20.0, min(5000.0, ms))})
+            pos = m.end()
+        tail = chunk[pos:].strip()
+        if tail:
+            out.extend(_split_emph(tail, cur_len_scale, cur_pitch))
+        return out
+
+    segments: List[Dict[str, Any]] = []
+    pos = 0
+    for pm in _PROSODY_TAG_RE.finditer(text):
+        before = text[pos:pm.start()]
+        if before.strip():
+            segments.extend(_split_pauses(before, base_length_scale, base_pitch_shift))
+        attrs = pm.group(1) or ""
+        inner = pm.group(2) or ""
+        rate_m = re.search(r"rate\s*=\s*[\"']?([0-9]+(?:\.[0-9]+)?)[\"']?", attrs, flags=re.IGNORECASE)
+        pitch_m = re.search(r"pitch\s*=\s*[\"']?([+\-]?[0-9]+(?:\.[0-9]+)?)[\"']?", attrs, flags=re.IGNORECASE)
+        seg_len_scale = base_length_scale / max(0.35, min(2.5, float(rate_m.group(1)))) if rate_m else base_length_scale
+        seg_pitch = base_pitch_shift + (float(pitch_m.group(1)) if pitch_m else 0.0)
+        if inner.strip():
+            segments.extend(_split_pauses(inner, seg_len_scale, seg_pitch))
+        pos = pm.end()
+
+    rest = text[pos:]
+    if rest.strip():
+        segments.extend(_split_pauses(rest, base_length_scale, base_pitch_shift))
+
+    # Склеиваем висячую одиночную пунктуацию (например точку после </prosody>) с предыдущим речевым сегментом
+    merged: List[Dict[str, Any]] = []
+    for seg in segments:
+        if seg["type"] == "speech" and not re.search(r"[А-Яа-яЁёA-Za-z0-9]", seg["text"]):
+            if merged and merged[-1]["type"] == "speech":
+                merged[-1]["text"] = merged[-1]["text"].rstrip() + seg["text"]
+            continue
+        merged.append(seg)
+    return merged
+
+
+def _concat_wav_segments(parts: List[np.ndarray], sr: int, fade_ms: float = 5.0) -> np.ndarray:
+    """Мягко склеивает WAV-сегменты и паузы без щелчков на стыках."""
+    if not parts:
+        return np.zeros(int(0.1 * sr), dtype=np.float32)
+    if len(parts) == 1:
+        return np.asarray(parts[0], dtype=np.float32)
+    fade_n = max(1, int(sr * fade_ms / 1000.0))
+    cleaned: List[np.ndarray] = []
+    for p in parts:
+        arr = np.asarray(p, dtype=np.float32).copy()
+        if arr.size > 2 * fade_n and np.max(np.abs(arr)) > 1e-6:
+            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            arr[:fade_n] *= ramp
+            arr[-fade_n:] *= ramp[::-1]
+        cleaned.append(arr)
+    return np.concatenate(cleaned, axis=0)
 
 
 def parse_speaker_weighting(spec: str) -> Dict[int, float]:
     """Разбирает строку весов (`0:0.5 3:0.5` или `1:1.25 0:-0.25`) в словарь."""
     weights: Dict[int, float] = {}
-    for token in (spec or "").strip().split():
+    for token in (spec or "").strip().replace(",", " ").split():
         if ":" not in token:
             continue
         sid_str, w_str = token.split(":", 1)
@@ -241,6 +407,7 @@ def synth_single_universal(
     length_scale: float = 1.0,
     pitch_shift_semitones: float = 0.0,
     noise_scale: float = 0.45,
+    variation_scale: float = 0.0,
     vocoder_mode: str = "bigvgan_pt",
     vocoder_source: str = "",
     vocoder_config: str = "",
@@ -257,10 +424,71 @@ def synth_single_universal(
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     cfg = FrankensteinConfig()
 
+    # Поддержка мини-SSML (<pause=...>, <prosody rate="..." pitch="...">) поверх любого движка
+    ssml_segs = parse_mini_ssml_segments(raw_text, length_scale, pitch_shift_semitones)
+    if len(ssml_segs) > 1 or (len(ssml_segs) == 1 and (
+        abs(ssml_segs[0].get("length_scale", length_scale) - length_scale) > 1e-6
+        or abs(ssml_segs[0].get("pitch_shift", pitch_shift_semitones) - pitch_shift_semitones) > 1e-6
+        or ssml_segs[0]["type"] == "pause"
+    )):
+        wav_parts: List[np.ndarray] = []
+        last_res: Optional[Dict[str, Any]] = None
+        sr_out = cfg.sample_rate
+        # Если выбран random, фиксируем один рецепт на все сегменты фразы!
+        effective_weighting = speaker_weighting
+        fixed_recipe = ""
+        for seg in ssml_segs:
+            if seg["type"] == "pause":
+                n_sil = max(1, int(sr_out * (seg["ms"] / 1000.0)))
+                wav_parts.append(np.zeros(n_sil, dtype=np.float32))
+                continue
+            sub_res = synth_single_universal(
+                raw_text=seg["text"],
+                drive_dir=drive_dir,
+                engine_target=engine_target,
+                model_select=model_select,
+                custom_model_source=custom_model_source,
+                speaker_id=speaker_id,
+                morph_speaker_b=morph_speaker_b,
+                morph_alpha=morph_alpha,
+                speaker_weighting=effective_weighting,
+                prosody_id=prosody_id,
+                length_scale=seg["length_scale"],
+                pitch_shift_semitones=seg["pitch_shift"],
+                noise_scale=noise_scale,
+                variation_scale=variation_scale,
+                vocoder_mode=vocoder_mode,
+                vocoder_source=vocoder_source,
+                vocoder_config=vocoder_config,
+                auto_stress=auto_stress,
+                device=device,
+            )
+            if sub_res.get("mix_recipe") and not fixed_recipe:
+                fixed_recipe = sub_res["mix_recipe"]
+                effective_weighting = fixed_recipe
+            sr_out = sub_res["sr"]
+            wav_parts.append(sub_res["wav"])
+            last_res = sub_res
+        full_wav = _concat_wav_segments(wav_parts, sr_out)
+        wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+        base_out = dict(last_res or {})
+        base_out.update({
+            "wav": full_wav,
+            "sr": sr_out,
+            "wav_mel": wav_mel,
+            "stressed": " | ".join(s["text"] for s in ssml_segs if s["type"] == "speech"),
+        })
+        return base_out
+
     text_in = maybe_auto_stress(raw_text) if auto_stress else raw_text.strip()
     phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
 
-    cache_dir = Path("/content/model_cache") if Path("/content").exists() else Path("vocoder_cache")
+    if Path("/kaggle/working").exists():
+        cache_dir = Path("/kaggle/working/model_cache")
+    elif Path("/content").exists():
+        cache_dir = Path("/content/model_cache")
+    else:
+        cache_dir = Path("vocoder_cache")
     if custom_model_source and custom_model_source.strip():
         ext_guess = ".onnx" if custom_model_source.strip().lower().endswith(".onnx") else ".pt"
         ckpt_file = resolve_remote_or_local_file(
@@ -286,6 +514,7 @@ def synth_single_universal(
     retro_bin: Optional[int] = None
     active_spks: List[int] = info.get("active_speakers") or [0]
     used_sid = int(speaker_id) if speaker_id is not None else int(info.get("finetune_speaker_id") or (active_spks[0] if active_spks else 0))
+    mix_recipe = ""
 
     if eng in ("frankenstein", "frankenstein_finetune"):
         from frankenstein_engine.model import FrankensteinTTS
@@ -297,8 +526,20 @@ def synth_single_universal(
         if speaker_id is None:
             ft_s = ck.get("finetune_speaker_id")
             used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
-        spk_w = parse_speaker_weighting(speaker_weighting)
+        sw_raw = (speaker_weighting or "").strip()
+        if sw_raw.lower().startswith("random"):
+            seed_val = None
+            if ":" in sw_raw:
+                try:
+                    seed_val = int(sw_raw.split(":", 1)[1].strip())
+                except Exception:
+                    seed_val = None
+            spk_w, mix_recipe = build_random_speaker_weights(active_spks, seed=seed_val)
+        else:
+            spk_w = parse_speaker_weighting(sw_raw)
         p_id = int(prosody_id) if prosody_id is not None else used_sid
+        if not (0 <= p_id < m_cfg.n_prosodies):
+            p_id = 0
         with torch.no_grad():
             out = tts.infer(
                 torch.tensor([pids], dtype=torch.long, device=dev),
@@ -313,6 +554,7 @@ def synth_single_universal(
                 length_scale=length_scale,
                 pitch_shift_semitones=pitch_shift_semitones,
                 noise_scale=noise_scale,
+                variation_scale=variation_scale,
             )
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy()
@@ -325,6 +567,8 @@ def synth_single_universal(
         sess = ort.InferenceSession(str(ckpt_file), providers=["CPUExecutionProvider"])
         sp_b = int(morph_speaker_b) if (morph_alpha > 0 and morph_speaker_b is not None) else used_sid
         p_id = int(prosody_id) if prosody_id is not None else used_sid
+        if not (0 <= p_id < cfg.n_prosodies):
+            p_id = 0
         inputs = {
             "phoneme_ids": np.asarray([pids], dtype=np.int64),
             "lang_ids": np.asarray([lids], dtype=np.int64),
@@ -432,6 +676,7 @@ def synth_single_universal(
         "model_label": f"{eng} | {ckpt_file.name}",
         "vocoder_label": voc_label,
         "speaker_id": used_sid,
+        "mix_recipe": mix_recipe,
         "active_speakers": active_spks,
         "stressed": text_in,
         "phonemes": phon_str,

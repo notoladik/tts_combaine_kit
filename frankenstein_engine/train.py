@@ -136,7 +136,7 @@ def main():
     ap.add_argument("--nikolai-warmup-steps", "--warmup-steps", dest="nikolai_warmup_steps", type=int, default=2000,
                     help="Первые N шагов греть внимание на одном ровном спикере (0 = сразу 50/50)")
     ap.add_argument("--warmup-speaker-id", type=int, default=1,
-                    help="ID спикера для прогрева MAS (по умолчанию 1 = ровный синтетический слот, если есть в датасете)")
+                    help="ID спикера для стартового прогрева MAS (по умолчанию 1, если есть в датасете)")
     ap.add_argument("--flow-start-step", type=int, default=3000,
                     help="На каком шаге включать Residual Flow поверх устоявшегося PostNet")
     ap.add_argument("--save-every", type=int, default=1000)

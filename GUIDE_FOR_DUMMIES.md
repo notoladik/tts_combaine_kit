@@ -67,7 +67,7 @@
 
 Если у тебя есть готовый претрейн (`frankenstein_finalized.pt` на Google Диске или по ссылке/ID) и `.zip`-архив с записями твоего голоса (`15–30 минут`):
 
-1. Создай на своём Google Диске папку `MyDrive/tts_frankenstein` (туда будут сохраняться чекпоинты) и положи туда `tts_combaine_kit.zip` (если репозиторий приватный) и базовый претрейн `frankenstein_finalized.pt` (либо скопируй его Google Drive ID).
+1. Создай на своём Google Диске папку `MyDrive/tts_frankenstein` (туда будут сохраняться чекпоинты) и положи туда базовый претрейн `frankenstein_finalized.pt` (либо скопируй его Google Drive ID). Код в шаге 1 автоматически подтянется с открытого `GitHub` (при желании можно положить рядом запасной `tts_combaine_kit.zip`).
 2. Открой **`Colab_Frankenstein_Simple.ipynb`** в Google Colab и включи видеокарту: **`Runtime → Change runtime type → T4 GPU`**.
 3. Иди сверху вниз по 6 шагам кнопкой **Play**:
    - **Шаг 1 (`1. Setup & Dependencies`)**: монтирует Google Диск и ставит зависимости.

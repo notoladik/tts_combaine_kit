@@ -181,16 +181,19 @@ class FrankensteinTTS(nn.Module):
         pitch_scale: float = 1.0,
         pitch_shift_semitones: float = 0.0,
         noise_scale: float = 0.5,
+        variation_scale: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         """
-        Синтез мел-спектрограммы без путаницы параметров:
-        если prosody_id / bw_id не переданы явно, они автоматически подбираются под выбранного спикера
-        (для speaker_id=1 Николая родной bw_id=0, для остальных bw_id=1).
+        Синтез мел-спектрограммы:
+        если prosody_id / bw_id не переданы явно, по умолчанию используется полный спектр (bw_id=1, 22.05 кГц).
+        variation_scale > 0 добавляет лёгкую вариативность длительностей и тона при повторном чтении.
         """
         if prosody_id is None:
             prosody_id = int(speaker_id) if int(speaker_id) < self.cfg.n_prosodies else 0
+        else:
+            prosody_id = int(prosody_id) if 0 <= int(prosody_id) < self.cfg.n_prosodies else 0
         if bw_id is None:
-            bw_id = 0 if (int(speaker_id) == 1 and morph_speaker_b is None and not speaker_weights) else 1
+            bw_id = 1
 
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -205,6 +208,9 @@ class FrankensteinTTS(nn.Module):
 
         f0_mod = (f0_semi * pitch_scale + pitch_shift_semitones) * text_mask.squeeze(1)
         w = (torch.exp(log_dur) - 1.0) * text_mask.squeeze(1) * length_scale
+        if variation_scale > 0.0:
+            w = w * torch.clamp(1.0 + 0.06 * float(variation_scale) * torch.randn_like(w), min=0.75, max=1.25)
+            f0_mod = (f0_mod + 0.35 * float(variation_scale) * torch.randn_like(f0_mod)) * text_mask.squeeze(1)
         durations = torch.clamp(torch.ceil(w), min=1.0).to(torch.long) * text_mask.squeeze(1).to(torch.long)
         mel_lengths = torch.clamp(durations.sum(dim=1), min=1)
         max_mel_len = int(mel_lengths.max().item())
@@ -274,8 +280,8 @@ class FrankensteinTTS(nn.Module):
 
     def freeze_for_fast_voice_finetune(self, new_speaker_id: int, init_from_speaker_id: int = 0):
         """
-        Режим быстрого файнтюна нового голоса по 15–30 минутам аудио:
-        1) Копирует стартовый тембр (0 = живой Денис, 1 = ретро Николай) в новый слот;
+        Режим быстрого файнтюна нового голоса по 5–30 минутам аудио:
+        1) Копирует стартовый тембр донора из базы в новый слот;
         2) Намертво замораживает фонемный энкодер, чтобы не сломать русскую дикцию!
         """
         with torch.no_grad():
