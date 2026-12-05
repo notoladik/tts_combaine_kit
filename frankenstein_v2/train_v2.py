@@ -140,6 +140,13 @@ def main() -> None:
     if len(train_ds) == 0:
         raise RuntimeError(f"Пустой train_manifest.jsonl в {data_root}")
 
+    if args.finetune_lora:
+        for r in train_ds.rows:
+            r["speaker_id"] = int(args.target_speaker_id)
+        if val_ds is not None:
+            for r in val_ds.rows:
+                r["speaker_id"] = int(args.target_speaker_id)
+
     active_speakers = sorted({int(r.get("speaker_id", 0)) for r in train_ds.rows})
     train_loader = DataLoader(
         train_ds,
@@ -180,11 +187,13 @@ def main() -> None:
     def _build_payload(include_opt: bool) -> Dict:
         payload = {
             "version": 2,
+            "engine": "frankenstein_v2_finetune" if args.finetune_lora else "frankenstein_v2",
             "model_name": args.model_name,
             "step": step,
             "best_val": best_val,
             "config": asdict(cfg),
             "active_speakers": active_speakers,
+            "finetune_speaker_id": int(args.target_speaker_id) if args.finetune_lora else None,
             "is_lora": bool(args.finetune_lora),
             "lora_r": int(args.lora_r) if args.finetune_lora else 0,
             "model": model.state_dict(),

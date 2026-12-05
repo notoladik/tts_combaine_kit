@@ -424,65 +424,6 @@ def synth_single_universal(
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     cfg = FrankensteinConfig()
 
-    # Поддержка мини-SSML (<pause=...>, <prosody rate="..." pitch="...">) поверх любого движка
-    ssml_segs = parse_mini_ssml_segments(raw_text, length_scale, pitch_shift_semitones)
-    if len(ssml_segs) > 1 or (len(ssml_segs) == 1 and (
-        abs(ssml_segs[0].get("length_scale", length_scale) - length_scale) > 1e-6
-        or abs(ssml_segs[0].get("pitch_shift", pitch_shift_semitones) - pitch_shift_semitones) > 1e-6
-        or ssml_segs[0]["type"] == "pause"
-    )):
-        wav_parts: List[np.ndarray] = []
-        last_res: Optional[Dict[str, Any]] = None
-        sr_out = cfg.sample_rate
-        # Если выбран random, фиксируем один рецепт на все сегменты фразы!
-        effective_weighting = speaker_weighting
-        fixed_recipe = ""
-        for seg in ssml_segs:
-            if seg["type"] == "pause":
-                n_sil = max(1, int(sr_out * (seg["ms"] / 1000.0)))
-                wav_parts.append(np.zeros(n_sil, dtype=np.float32))
-                continue
-            sub_res = synth_single_universal(
-                raw_text=seg["text"],
-                drive_dir=drive_dir,
-                engine_target=engine_target,
-                model_select=model_select,
-                custom_model_source=custom_model_source,
-                speaker_id=speaker_id,
-                morph_speaker_b=morph_speaker_b,
-                morph_alpha=morph_alpha,
-                speaker_weighting=effective_weighting,
-                prosody_id=prosody_id,
-                length_scale=seg["length_scale"],
-                pitch_shift_semitones=seg["pitch_shift"],
-                noise_scale=noise_scale,
-                variation_scale=variation_scale,
-                vocoder_mode=vocoder_mode,
-                vocoder_source=vocoder_source,
-                vocoder_config=vocoder_config,
-                auto_stress=auto_stress,
-                device=device,
-            )
-            if sub_res.get("mix_recipe") and not fixed_recipe:
-                fixed_recipe = sub_res["mix_recipe"]
-                effective_weighting = fixed_recipe
-            sr_out = sub_res["sr"]
-            wav_parts.append(sub_res["wav"])
-            last_res = sub_res
-        full_wav = _concat_wav_segments(wav_parts, sr_out)
-        wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
-        base_out = dict(last_res or {})
-        base_out.update({
-            "wav": full_wav,
-            "sr": sr_out,
-            "wav_mel": wav_mel,
-            "stressed": " | ".join(s["text"] for s in ssml_segs if s["type"] == "speech"),
-        })
-        return base_out
-
-    text_in = maybe_auto_stress(raw_text) if auto_stress else raw_text.strip()
-    phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
-
     if Path("/kaggle/working").exists():
         cache_dir = Path("/kaggle/working/model_cache")
     elif Path("/content").exists():
@@ -504,6 +445,68 @@ def synth_single_universal(
         )
 
     eng = str(info.get("engine") or "frankenstein")
+
+    # Поддержка мини-SSML (<pause=...>, <prosody rate="..." pitch="...">) для v1 и музейных движков;
+    # для frankenstein_v2 теги (<pause>, <prosody>, <whisper>, <breath/>, *слово*) обрабатываются нативно за один прогон.
+    if eng not in ("frankenstein_v2", "frankenstein_v2_finetune"):
+        ssml_segs = parse_mini_ssml_segments(raw_text, length_scale, pitch_shift_semitones)
+        if len(ssml_segs) > 1 or (len(ssml_segs) == 1 and (
+            abs(ssml_segs[0].get("length_scale", length_scale) - length_scale) > 1e-6
+            or abs(ssml_segs[0].get("pitch_shift", pitch_shift_semitones) - pitch_shift_semitones) > 1e-6
+            or ssml_segs[0]["type"] == "pause"
+        )):
+            wav_parts: List[np.ndarray] = []
+            last_res: Optional[Dict[str, Any]] = None
+            sr_out = cfg.sample_rate
+            # Если выбран random, фиксируем один рецепт на все сегменты фразы!
+            effective_weighting = speaker_weighting
+            fixed_recipe = ""
+            for seg in ssml_segs:
+                if seg["type"] == "pause":
+                    n_sil = max(1, int(sr_out * (seg["ms"] / 1000.0)))
+                    wav_parts.append(np.zeros(n_sil, dtype=np.float32))
+                    continue
+                sub_res = synth_single_universal(
+                    raw_text=seg["text"],
+                    drive_dir=drive_dir,
+                    engine_target=engine_target,
+                    model_select=model_select,
+                    custom_model_source=custom_model_source,
+                    speaker_id=speaker_id,
+                    morph_speaker_b=morph_speaker_b,
+                    morph_alpha=morph_alpha,
+                    speaker_weighting=effective_weighting,
+                    prosody_id=prosody_id,
+                    length_scale=seg["length_scale"],
+                    pitch_shift_semitones=seg["pitch_shift"],
+                    noise_scale=noise_scale,
+                    variation_scale=variation_scale,
+                    vocoder_mode=vocoder_mode,
+                    vocoder_source=vocoder_source,
+                    vocoder_config=vocoder_config,
+                    auto_stress=auto_stress,
+                    device=device,
+                )
+                if sub_res.get("mix_recipe") and not fixed_recipe:
+                    fixed_recipe = sub_res["mix_recipe"]
+                    effective_weighting = fixed_recipe
+                sr_out = sub_res["sr"]
+                wav_parts.append(sub_res["wav"])
+                last_res = sub_res
+            full_wav = _concat_wav_segments(wav_parts, sr_out)
+            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+            base_out = dict(last_res or {})
+            base_out.update({
+                "wav": full_wav,
+                "sr": sr_out,
+                "wav_mel": wav_mel,
+                "stressed": " | ".join(s["text"] for s in ssml_segs if s["type"] == "speech"),
+            })
+            return base_out
+
+    text_in = maybe_auto_stress(raw_text) if auto_stress else raw_text.strip()
+    phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
+
     is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig", "legacy:vits2", "museum:vits")
     voc = None if is_e2e else build_smart_vocoder_bridge(
         drive_dir, cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
@@ -559,6 +562,64 @@ def synth_single_universal(
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy()
         retro_bin = tts.retro_cutoff_bin
+        wav = voc.decode(pred_mel)
+        sr = m_cfg.sample_rate
+
+    elif eng in ("frankenstein_v2", "frankenstein_v2_finetune"):
+        from frankenstein_v2.config_v2 import FrankensteinV2Config
+        from frankenstein_v2.frontend_v2 import text_to_v2_inputs
+        from frankenstein_v2.model_v2 import FrankensteinTTSv2
+
+        ck = torch.load(str(ckpt_file), map_location=dev, weights_only=False)
+        m_cfg = FrankensteinV2Config(**ck.get("config", {}))
+        tts_v2 = FrankensteinTTSv2(m_cfg).to(dev).eval()
+        if ck.get("is_lora"):
+            ft_s_lora = int(ck.get("finetune_speaker_id") or 5)
+            tts_v2.enable_lora_finetune(new_speaker_id=ft_s_lora, donor_speaker_id=0)
+        tts_v2.load_state_dict(ck["model"], strict=False)
+        active_spks = resolve_active_speakers_from_ckpt(ck)
+        if speaker_id is None:
+            ft_s = ck.get("finetune_speaker_id")
+            used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
+
+        v2_inp = text_to_v2_inputs(text_in)
+        phon_str = v2_inp["phoneme_str"]
+        pids = v2_inp["phoneme_ids"]
+        lids = v2_inp["lang_ids"]
+
+        sw_raw = (speaker_weighting or "").strip()
+        if sw_raw.lower().startswith("random"):
+            seed_val = None
+            if ":" in sw_raw:
+                try:
+                    seed_val = int(sw_raw.split(":", 1)[1].strip())
+                except Exception:
+                    seed_val = None
+            spk_w, mix_recipe = build_random_speaker_weights(active_spks, seed=seed_val)
+        else:
+            spk_w = parse_speaker_weighting(sw_raw)
+            if not spk_w and morph_alpha > 0 and morph_speaker_b is not None:
+                a = max(0.0, min(1.0, float(morph_alpha)))
+                spk_w = {int(used_sid): 1.0 - a, int(morph_speaker_b): a}
+
+        with torch.no_grad():
+            out = tts_v2.infer(
+                torch.tensor([pids], dtype=torch.long, device=dev),
+                torch.tensor([lids], dtype=torch.long, device=dev),
+                speaker_id=used_sid,
+                speaker_weights=spk_w or None,
+                active_speaker_ids=active_spks,
+                length_scale=length_scale,
+                pitch_shift_semitones=pitch_shift_semitones,
+                dur_noise=max(0.0, float(noise_scale)),
+                rate_scales=torch.tensor([v2_inp["rate_scales"]], dtype=torch.float32, device=dev),
+                pitch_deltas=torch.tensor([v2_inp["pitch_deltas"]], dtype=torch.float32, device=dev),
+                pause_ms=torch.tensor([v2_inp["pause_ms"]], dtype=torch.float32, device=dev),
+                whisper_levels=torch.tensor([v2_inp["whisper_levels"]], dtype=torch.float32, device=dev),
+                breath_flags=torch.tensor([v2_inp["breath_flags"]], dtype=torch.float32, device=dev),
+            )
+        pred_mel = out["mel"][0].cpu().numpy()
+        attn = out["attn"][0].cpu().numpy()
         wav = voc.decode(pred_mel)
         sr = m_cfg.sample_rate
 

@@ -40,6 +40,8 @@ from museum_harness.autopatch_legacy_repos import LEGACY_REPOS, FORK_REPO_NAMES,
 AVAILABLE_ENGINES = [
     "frankenstein",
     "frankenstein_finetune",
+    "frankenstein_v2",
+    "frankenstein_v2_finetune",
     "museum:dc_tts",
     "museum:tacotron2",
     "museum:forward_tacotron",
@@ -244,6 +246,54 @@ def run_frankenstein_finetune(args):
         "--lr", str(min(args.lr, 1e-4)),
         "--start-from", args.start_from,
     ]
+    _run(cmd)
+
+
+def run_frankenstein_v2(args, finetune: bool = False):
+    drive_dir = Path(args.drive_dir)
+    is_ft = bool(finetune or getattr(args, "finetune", False))
+    ds_root = _prepare_finetune_data_root(Path(args.data_root), "frankenstein_v2") if is_ft else Path(args.data_root)
+    args_for_dir = argparse.Namespace(**vars(args))
+    args_for_dir.finetune = is_ft
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, "frankenstein_v2", args_for_dir)
+    base_src = ""
+    target_sid = 5
+    if is_ft:
+        raw_base = _resolve_base_for_engine(drive_dir, "frankenstein_v2", args_for_dir, (".pt",))
+        base_src = _download_if_needed(raw_base, drive_dir, "base_frankenstein_v2.pt")
+        raw_tsid = str(getattr(args, "target_speaker_id", "auto") or "auto").strip()
+        if raw_tsid.isdigit():
+            target_sid = int(raw_tsid)
+        elif base_src and Path(base_src).is_file():
+            try:
+                import torch
+                ck = torch.load(base_src, map_location="cpu", weights_only=False)
+                used = set(int(x) for x in (ck.get("active_speakers") or []))
+                for cand in range(5, 128):
+                    if cand not in used:
+                        target_sid = cand
+                        break
+            except Exception:
+                target_sid = 5
+
+    cmd = [
+        sys.executable, "-m", "frankenstein_v2.train_v2",
+        "--data-root", str(ds_root),
+        "--ckpt-dir", str(run_out),
+        "--audio-profile", str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel"),
+        "--model-name", m_name,
+        "--batch-size", str(min(args.batch_size, 16)),
+        "--lr", str(min(args.lr, 1e-4) if is_ft else args.lr),
+        "--start-from", args.start_from,
+        "--max-steps", str(args.max_steps),
+        "--warmup-steps", str(min(args.warmup_steps, 500) if is_ft else args.warmup_steps),
+        "--save-every", str(min(args.save_every, 500) if is_ft else args.save_every),
+        "--eval-every", str(min(args.eval_every, 500) if is_ft else args.eval_every),
+    ]
+    if is_ft:
+        cmd.extend(["--finetune-lora", "--target-speaker-id", str(target_sid)])
+        if base_src:
+            cmd.extend(["--base-ckpt", base_src])
     _run(cmd)
 
 
@@ -730,12 +780,15 @@ def main():
     ap.add_argument("--new-manifest", default="auto")
     ap.add_argument("--target-speaker-id", default="auto")
     ap.add_argument("--init-from", default="auto")
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=["22k_80mel", "24k_100mel", "44k_128mel"])
     ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх базовой модели для любого движка")
     args = ap.parse_args()
 
     eng = args.engine
     if args.finetune and eng == "frankenstein":
         eng = "frankenstein_finetune"
+    elif args.finetune and eng == "frankenstein_v2":
+        eng = "frankenstein_v2_finetune"
     if args.prepare_only:
         ds_root = Path(args.data_root)
         cfg_out = Path("/content/standalone_configs") if Path("/content").exists() else Path("standalone_configs")
@@ -752,6 +805,8 @@ def main():
         run_frankenstein(args)
     elif eng == "frankenstein_finetune":
         run_frankenstein_finetune(args)
+    elif eng in ("frankenstein_v2", "frankenstein_v2_finetune"):
+        run_frankenstein_v2(args, finetune=(eng == "frankenstein_v2_finetune"))
     elif eng.startswith("museum:"):
         run_museum_acoustic(eng.split(":", 1)[1], args)
     elif eng.startswith("vocoder:"):

@@ -90,6 +90,8 @@ def inspect_pt_light(pt_path: Path) -> Dict[str, Any]:
             raw_arch = ck.get("arch") or ""
             if raw_eng:
                 info["engine"] = raw_eng
+            elif ck.get("version") == 2:
+                info["engine"] = "frankenstein_v2_finetune" if (ck.get("is_lora") or "finetune" in pt_path.name) else "frankenstein_v2"
             elif raw_arch in ("dc_tts", "tacotron2", "forward_tacotron", "glow_tts", "vits"):
                 info["engine"] = f"museum:{raw_arch}"
             elif "finetune_speaker_id" in ck or pt_path.name.startswith("finetune_"):
@@ -204,7 +206,7 @@ def discover_all_models(drive_dir: Path, include_onnx: bool = True) -> List[Dict
             if top.suffix == ".pt":
                 pt_m = inspect_pt_light(top)
                 meta.update({k: v for k, v in pt_m.items() if v is not None and k != "name"})
-                if not str(meta.get("engine", "")).startswith(("museum:", "legacy:", "coqui:")):
+                if not str(meta.get("engine", "")).startswith(("museum:", "legacy:", "coqui:", "frankenstein_v2")):
                     meta["engine"] = eng_guess
             items.append(meta)
 
@@ -296,9 +298,13 @@ def resolve_checkpoint_smart(
                 continue
             elif ac_key == "frankenstein_finetune" and eng != "frankenstein_finetune":
                 continue
+            elif ac_key == "frankenstein_v2" and eng not in ("frankenstein_v2", "frankenstein_v2_finetune"):
+                continue
+            elif ac_key == "frankenstein_v2_finetune" and eng != "frankenstein_v2_finetune":
+                continue
             elif ac_key == "frankenstein_onnx" and eng != "frankenstein_onnx":
                 continue
-            elif ac_key not in ("frankenstein", "frankenstein_finetune", "frankenstein_onnx"):
+            elif ac_key not in ("frankenstein", "frankenstein_finetune", "frankenstein_v2", "frankenstein_v2_finetune", "frankenstein_onnx"):
                 if not (eng.startswith(ac_prefix) or ac_prefix in eng or ac_norm in fname or ac_prefix in mname):
                     continue
         if ms_key:
