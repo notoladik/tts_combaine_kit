@@ -47,7 +47,13 @@ class FrankensteinTTSv2(nn.Module):
         nn.init.normal_(self.timbre_emb.weight, 0.0, 0.1)
         nn.init.normal_(self.style_emb.weight, 0.0, 0.1)
 
-        self.ref_style_enc = ReferenceStyleEncoder(c.n_mels, c.style_dim, hidden=c.ref_style_channels)
+        self.ref_style_enc = ReferenceStyleEncoder(
+            c.n_mels,
+            c.style_dim,
+            hidden=c.ref_style_channels,
+            bottleneck_dim=c.style_bottleneck_dim,
+            n_spk=c.n_speakers,
+        )
         self.variance = StochasticDurationPredictor(c.d_model, c.style_dim)
         self.frame_proj = nn.Conv1d(c.d_model, c.d_model, kernel_size=1)
 
@@ -96,6 +102,7 @@ class FrankensteinTTSv2(nn.Module):
         target_energy: torch.Tensor,
         speaker_id: torch.Tensor,
         use_ref_style_prob: float = 0.5,
+        inpaint_prob: float = 0.15,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         t_mel = target_mel.shape[2]
@@ -113,9 +120,14 @@ class FrankensteinTTSv2(nn.Module):
 
         # Стиль: либо из таблицы, либо из референсного мела (с маской без паддинга!)
         style_tbl = self.style_emb(speaker_id)
+        loss_style_grl = torch.zeros((), device=target_mel.device)
         if use_ref_style_prob > 0.0 and torch.rand(1).item() < use_ref_style_prob:
-            style_ref = self.ref_style_enc(target_mel, ref_mask=frame_mask)
+            style_ref, spk_logits = self.ref_style_enc(
+                target_mel, ref_mask=frame_mask, grl_lambda=self.cfg.style_grl_lambda
+            )
             loss_style_align = F.mse_loss(style_ref, style_tbl.detach())
+            if spk_logits is not None:
+                loss_style_grl = F.cross_entropy(spk_logits, speaker_id)
             style_vec = style_ref
         else:
             style_vec = style_tbl
@@ -143,7 +155,12 @@ class FrankensteinTTSv2(nn.Module):
         timbre_vec = self.timbre_emb(speaker_id)
         cond_vec = torch.cat([timbre_vec, style_vec], dim=-1)
         loss_cfm = self.cfm.compute_loss(
-            target_mel, h_frame, cond_vec, frame_mask, cfg_dropout=self.cfg.cfg_dropout
+            target_mel,
+            h_frame,
+            cond_vec,
+            frame_mask,
+            cfg_dropout=self.cfg.cfg_dropout,
+            inpaint_prob=float(inpaint_prob),
         )
 
         total_loss = (
@@ -153,6 +170,7 @@ class FrankensteinTTSv2(nn.Module):
             + 0.25 * loss_f0
             + 0.25 * loss_en
             + 0.1 * loss_style_align
+            + 0.05 * loss_style_grl
         )
         return {
             "loss": total_loss,
@@ -161,6 +179,7 @@ class FrankensteinTTSv2(nn.Module):
             "prior": loss_prior.detach(),
             "f0": loss_f0.detach(),
             "attn": attn.detach(),
+            "style_grl": loss_style_grl.detach(),
         }
 
     @staticmethod
@@ -194,6 +213,9 @@ class FrankensteinTTSv2(nn.Module):
         pitch_deltas: Optional[torch.Tensor] = None,
         pause_ms: Optional[torch.Tensor] = None,
         solver: str = "midpoint",
+        whisper_levels: Optional[torch.Tensor] = None,
+        breath_flags: Optional[torch.Tensor] = None,
+        whisper_level: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -221,13 +243,37 @@ class FrankensteinTTSv2(nn.Module):
 
         timbre_vec = _mix_embedding(self.timbre_emb)
         if ref_mel is not None:
-            style_vec = self.ref_style_enc(ref_mel.to(device))
+            style_vec, _ = self.ref_style_enc(ref_mel.to(device))
             if style_vec.shape[0] == 1 and b > 1:
                 style_vec = style_vec.expand(b, -1)
         else:
             style_vec = _mix_embedding(self.style_emb)
 
         mu_dur, log_std_dur, f0_semi, energy = self.variance.predict_params(h_text, style_vec, text_mask)
+
+        # Шёпот и вдохи: гасим энергию и высоту тона на нужных фонемах
+        wl = None
+        if whisper_levels is not None:
+            wl = whisper_levels.to(device).float()
+            if wl.dim() == 1:
+                wl = wl.unsqueeze(0).expand(b, -1)
+        if whisper_level and float(whisper_level) > 0.0:
+            base_w = torch.full((b, t_text), float(whisper_level), device=device)
+            wl = base_w if wl is None else torch.clamp(wl + base_w, max=1.0)
+        if wl is not None:
+            wl = torch.clamp(wl, 0.0, 1.0)
+            energy = energy * (1.0 - 0.75 * wl)
+            f0_semi = f0_semi * (1.0 - 0.90 * wl)
+
+        bf = None
+        if breath_flags is not None:
+            bf = breath_flags.to(device).float()
+            if bf.dim() == 1:
+                bf = bf.unsqueeze(0).expand(b, -1)
+            bf = torch.clamp(bf, 0.0, 1.0)
+            energy = energy - 3.5 * bf
+            f0_semi = f0_semi * (1.0 - bf)
+
         d_noise = self.cfg.dur_noise_default if dur_noise is None else float(dur_noise)
         log_dur = self.variance.sample_log_dur(mu_dur, log_std_dur, dur_noise=d_noise)
 
@@ -267,6 +313,14 @@ class FrankensteinTTSv2(nn.Module):
             cfg_scale=self.cfg.cfg_scale_default if cfg_scale is None else float(cfg_scale),
             solver=solver,
         )
+        # Шёпот сушит верх спектра — глушим высокие каналы мела
+        if wl is not None and float(wl.max()) > 0.01:
+            lv = float(wl.max())
+            hi = int(self.cfg.n_mels * 0.55)
+            damp = torch.zeros(1, self.cfg.n_mels, 1, device=device, dtype=mel.dtype)
+            damp[:, hi:, :] = 1.0
+            mel = mel - 1.2 * lv * damp
+
         return {
             "mel": mel,
             "durations": durations,

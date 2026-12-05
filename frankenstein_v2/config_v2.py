@@ -45,11 +45,13 @@ AUDIO_PROFILES: Dict[str, Dict[str, float | int]] = {
 
 # Наследуем все 140 позиций v1, заменяя первые резервные ячейки <res_00..03> на маркеры экспрессии v2
 VOCAB_V2_SYMBOLS = list(VOCAB_SYMBOLS)
-_V2_EXTRA = ["<EXC>", "<EMPH>", "<WHISP>", "<PAUSE>"]
+_V2_EXTRA = ["<EXC>", "<EMPH>", "<WHISP>", "<PAUSE>", "<BREATH>"]
+_RES_SLOTS = [s for s in VOCAB_V2_SYMBOLS if s.startswith("<res_")]
 for _idx, _tok in enumerate(_V2_EXTRA):
-    res_name = f"<res_{_idx:02d}>"
-    if res_name in VOCAB_V2_SYMBOLS:
-        VOCAB_V2_SYMBOLS[VOCAB_V2_SYMBOLS.index(res_name)] = _tok
+    if _idx < len(_RES_SLOTS):
+        VOCAB_V2_SYMBOLS[VOCAB_V2_SYMBOLS.index(_RES_SLOTS[_idx])] = _tok
+    else:
+        VOCAB_V2_SYMBOLS.append(_tok)
 
 SYMBOL_TO_ID_V2 = {s: i for i, s in enumerate(VOCAB_V2_SYMBOLS)}
 ID_TO_SYMBOL_V2 = {i: s for i, s in enumerate(VOCAB_V2_SYMBOLS)}
@@ -81,9 +83,11 @@ class FrankensteinV2Config:
     enc_kernel_size: int = 5
     enc_dropout: float = 0.1
 
-    # Стохастическая длительность и стиль
+    # Стохастическая длительность и стиль (узкий bottleneck + GRL защищают стиль от утечки тембра)
     dur_noise_default: float = 0.6
     ref_style_channels: int = 128
+    style_bottleneck_dim: int = 32
+    style_grl_lambda: float = 0.05
 
     # OT-CFM декодер (Conditional Flow Matching)
     cfm_channels: int = 256

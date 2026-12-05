@@ -136,10 +136,34 @@ class RoPEPhonemeEncoder(nn.Module):
         return h, mu * text_mask, torch.clamp(logs, min=-6.0, max=2.0) * text_mask
 
 
+class _GradReverse(torch.autograd.Function):
+    """Gradient Reversal Layer: мешает вектору стиля запоминать конкретного спикера."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, lambd: float) -> torch.Tensor:  # type: ignore[override]
+        ctx.lambd = float(lambd)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):  # type: ignore[override]
+        return -ctx.lambd * grad, None
+
+
+def _grad_reverse(x: torch.Tensor, lambd: float) -> torch.Tensor:
+    return _GradReverse.apply(x, lambd)
+
+
 class ReferenceStyleEncoder(nn.Module):
     """Извлекает глобальный вектор интонации/стиля из референс-мела [B, n_mels, T_ref]."""
 
-    def __init__(self, n_mels: int, style_dim: int, hidden: int = 128):
+    def __init__(
+        self,
+        n_mels: int,
+        style_dim: int,
+        hidden: int = 128,
+        bottleneck_dim: int = 32,
+        n_spk: int = 0,
+    ):
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv1d(n_mels, hidden, kernel_size=5, stride=2, padding=2),
@@ -151,12 +175,24 @@ class ReferenceStyleEncoder(nn.Module):
             nn.Conv1d(hidden, hidden * 2, kernel_size=3, stride=1, padding=1),
             nn.SiLU(),
         )
+        # Узкое горлышко: глобальная интонация не должна тянуть за собой весь тембр
+        bneck = max(8, int(bottleneck_dim))
+        self.pre = nn.Sequential(
+            nn.Linear(hidden * 4, bneck),
+            nn.SiLU(),
+        )
         self.proj = nn.Sequential(
-            nn.Linear(hidden * 4, style_dim),
+            nn.Linear(bneck, style_dim),
             nn.Tanh(),
         )
+        self.grl_head = nn.Linear(bneck, int(n_spk)) if int(n_spk) > 0 else None
 
-    def forward(self, ref_mel: torch.Tensor, ref_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        ref_mel: torch.Tensor,
+        ref_mask: Optional[torch.Tensor] = None,
+        grl_lambda: float = 0.0,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         h = self.net(ref_mel)  # [B, 2*H, T']
         if ref_mask is not None:
             # Прореживаем маску под два Conv1d(stride=2) с точным выравниванием длины T'
@@ -168,7 +204,11 @@ class ReferenceStyleEncoder(nn.Module):
         else:
             mean = h.mean(dim=-1)
             std = h.var(dim=-1, unbiased=False).clamp(min=1e-5).sqrt()
-        return self.proj(torch.cat([mean, std], dim=-1))
+        z = self.pre(torch.cat([mean, std], dim=-1))
+        logits = None
+        if self.grl_head is not None and float(grl_lambda) > 0.0:
+            logits = self.grl_head(_grad_reverse(z, float(grl_lambda)))
+        return self.proj(z), logits
 
 
 class StochasticDurationPredictor(nn.Module):
@@ -380,6 +420,7 @@ class OTCFMDecoder(nn.Module):
         cond_vec: torch.Tensor,
         frame_mask: torch.Tensor,
         cfg_dropout: float = 0.1,
+        inpaint_prob: float = 0.0,
     ) -> torch.Tensor:
         b = target_mel.shape[0]
         device = target_mel.device
@@ -387,6 +428,12 @@ class OTCFMDecoder(nn.Module):
         t = torch.rand(b, device=device, dtype=mel_n.dtype)
         x0 = torch.randn_like(mel_n)
         t_view = t.view(b, 1, 1)
+
+        # Inpainting: часть кадров стартует с независимого шума, а лосс на них взвешен выше —
+        # так декодер учится дорисовывать пропущенный фрагмент по контексту соседей.
+        span_mask = self._random_span_mask(frame_mask, inpaint_prob) if inpaint_prob > 0.0 else None
+        if span_mask is not None and float(span_mask.sum()) > 0.0:
+            x0 = torch.where(span_mask > 0, torch.randn_like(mel_n), x0)
 
         # OT-путь между шумом x0 и нормализованным мелом x1
         x_t = (1.0 - (1.0 - self.sigma_min) * t_view) * x0 + t_view * mel_n
@@ -402,8 +449,33 @@ class OTCFMDecoder(nn.Module):
             cond_in = cond_vec
 
         pred_v = self.forward_velocity(x_t, t, h_frame_in, cond_in, frame_mask)
-        denom = torch.clamp(frame_mask.sum() * self.n_mels, min=1.0)
-        return F.mse_loss(pred_v * frame_mask, target_v * frame_mask, reduction="sum") / denom
+        weight = frame_mask if span_mask is None else frame_mask * (1.0 + 3.0 * span_mask)
+        denom = torch.clamp(weight.sum() * self.n_mels, min=1.0)
+        return ((pred_v - target_v) ** 2 * weight).sum() / denom
+
+    @staticmethod
+    def _random_span_mask(
+        frame_mask: torch.Tensor,
+        prob: float,
+        min_len: int = 4,
+        max_len: int = 32,
+    ) -> torch.Tensor:
+        """Случайный непрерывный спан кадров для inpainting-обучения."""
+        b, _, _ = frame_mask.shape
+        mask = torch.zeros_like(frame_mask)
+        if prob <= 0.0:
+            return mask
+        for i in range(b):
+            valid = int(frame_mask[i, 0].sum().item())
+            if valid < min_len + 2:
+                continue
+            if float(torch.rand(1).item()) > prob:
+                continue
+            span_max = max(min_len, min(int(max_len), valid - 1))
+            span = int(torch.randint(min_len, span_max + 1, (1,)).item())
+            start = int(torch.randint(0, valid - span + 1, (1,)).item())
+            mask[i, 0, start:start + span] = 1.0
+        return mask
 
     @torch.no_grad()
     def sample(
@@ -415,6 +487,8 @@ class OTCFMDecoder(nn.Module):
         cfg_scale: float = 1.4,
         temperature: float = 1.0,
         solver: str = "midpoint",
+        init_mel: Optional[torch.Tensor] = None,
+        init_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         b, _, t_mel = h_frame.shape
         device = h_frame.device
@@ -432,6 +506,15 @@ class OTCFMDecoder(nn.Module):
                 return v_uncond + float(cfg_scale) * (v_cond - v_uncond)
             return v_cond
 
+        # Inpainting при инференсе: известные кадры жёстко держим на месте (replacement),
+        # а замаскированные дорисовываем по контексту слева и справа.
+        use_init = init_mel is not None and init_mask is not None
+        target_n = keep = base_noise = None
+        if use_init:
+            target_n = self._norm_mel(init_mel.to(device).to(x.dtype)) * frame_mask
+            keep = ((1.0 - init_mask.to(device).float()) * frame_mask).to(x.dtype)
+            base_noise = x.clone()
+
         for i in range(steps):
             t0 = i * dt
             v1 = _vel(x, t0)
@@ -441,4 +524,8 @@ class OTCFMDecoder(nn.Module):
                 x = (x + dt * v_mid) * frame_mask
             else:
                 x = (x + dt * v1) * frame_mask
+            if use_init:
+                t_next = min(1.0, (i + 1) * dt)
+                repl = (1.0 - (1.0 - self.sigma_min) * t_next) * base_noise + t_next * target_n
+                x = torch.where(keep > 0, repl, x) * frame_mask
         return self._denorm_mel(x) * frame_mask
