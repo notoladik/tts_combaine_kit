@@ -289,6 +289,7 @@ def main():
     parser.add_argument("--max-dur", type=float, default=10.5, help="Макс. длина фразы в сек (10.5)")
     parser.add_argument("--min-silence-ms", type=int, default=350, help="Пауза для разреза в мс (350)")
     parser.add_argument("--vad-threshold", type=float, default=0.45, help="Порог чувствительности VAD (0.45)")
+    parser.add_argument("--no-vad", action="store_true", help="Не резать аудио через Silero VAD (если фразы уже нарезаны вручную)")
     parser.add_argument("--no-stress", action="store_true", help="Не запускать silero-stress")
     parser.add_argument("--zip", action="store_true", help="Сразу упаковать готовый <name>.zip под Colab finetune")
     parser.add_argument("--max-clips", type=int, default=0, help="Ограничить число фраз (0 = без лимита)")
@@ -334,21 +335,26 @@ def main():
     for fi, src_file in enumerate(files, 1):
         print(f"\n[{fi}/{len(files)}] Обработка: {src_file.name}")
         wav_22k = decode_to_mono_f32(src_file, TARGET_SR)
-        if len(wav_22k) < TARGET_SR * args.min_dur:
+        min_src_dur = 0.25 if args.no_vad else args.min_dur
+        if len(wav_22k) < TARGET_SR * min_src_dur:
             print("  -> слишком короткий файл, пропуск")
             continue
 
         g = math.gcd(TARGET_SR, VAD_SR)
         wav_16k = resample_poly(wav_22k, VAD_SR // g, TARGET_SR // g).astype(np.float32)
 
-        spans = split_speech_segments_vad(
-            wav_16k,
-            min_dur=args.min_dur,
-            max_dur=args.max_dur,
-            min_silence_ms=args.min_silence_ms,
-            vad_threshold=args.vad_threshold,
-        )
-        print(f"  -> VAD нашёл {len(spans)} речевых фрагментов")
+        if args.no_vad:
+            spans = [(0.0, len(wav_22k) / float(TARGET_SR))]
+            print("  -> режим --no-vad: берём файл целиком без нарезки")
+        else:
+            spans = split_speech_segments_vad(
+                wav_16k,
+                min_dur=args.min_dur,
+                max_dur=args.max_dur,
+                min_silence_ms=args.min_silence_ms,
+                vad_threshold=args.vad_threshold,
+            )
+            print(f"  -> VAD нашёл {len(spans)} речевых фрагментов")
 
         for s_t, e_t in spans:
             if args.max_clips > 0 and clip_idx >= args.max_clips:
@@ -368,7 +374,8 @@ def main():
                 no_speech_threshold=0.65,
             )
             raw_text = " ".join(seg.text.strip() for seg in segments).strip()
-            if not raw_text or len(re.findall(r"[А-Яа-яЁё]", raw_text)) < 3:
+            min_letters = 1 if args.no_vad else 3
+            if not raw_text or len(re.findall(r"[А-Яа-яЁё]", raw_text)) < min_letters:
                 skipped_short += 1
                 continue
             if HALLUCINATION_RE.search(raw_text):
@@ -385,7 +392,9 @@ def main():
             e_22 = min(len(wav_22k), int(e_t * TARGET_SR))
             seg_22k = normalize_rms_and_pad(wav_22k[s_22:e_22], sr=TARGET_SR)
             dur = len(seg_22k) / float(TARGET_SR)
-            if dur < 0.6 or dur > 12.5:
+            min_clip_dur = 0.25 if args.no_vad else 0.6
+            max_clip_dur = 20.0 if args.no_vad else 12.5
+            if dur < min_clip_dur or dur > max_clip_dur:
                 skipped_short += 1
                 continue
 
