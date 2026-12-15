@@ -218,6 +218,8 @@ class FrankensteinTTSv2(nn.Module):
         whisper_level: float = 0.0,
         init_mel: Optional[torch.Tensor] = None,
         init_mask: Optional[torch.Tensor] = None,
+        forced_durations: Optional[torch.Tensor] = None,
+        forced_f0_semi: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -252,6 +254,11 @@ class FrankensteinTTSv2(nn.Module):
             style_vec = _mix_embedding(self.style_emb)
 
         mu_dur, log_std_dur, f0_semi, energy = self.variance.predict_params(h_text, style_vec, text_mask)
+        if forced_f0_semi is not None:
+            f0_ext = forced_f0_semi.to(device).float()
+            if f0_ext.dim() == 1:
+                f0_ext = f0_ext.unsqueeze(0).expand(b, -1)
+            f0_semi = f0_ext
 
         # Шёпот и вдохи: гасим энергию и высоту тона на нужных фонемах
         wl = None
@@ -283,21 +290,27 @@ class FrankensteinTTSv2(nn.Module):
         if wl is not None or bf is not None:
             energy = energy - 2.5 * (wl if wl is not None else 0.0) - 3.5 * (bf if bf is not None else 0.0)
 
-        d_noise = self.cfg.dur_noise_default if dur_noise is None else float(dur_noise)
-        log_dur = self.variance.sample_log_dur(mu_dur, log_std_dur, dur_noise=d_noise)
+        if forced_durations is not None:
+            fd = forced_durations.to(device).long()
+            if fd.dim() == 1:
+                fd = fd.unsqueeze(0).expand(b, -1)
+            durations = torch.clamp(fd, min=1) * text_mask.squeeze(1).to(torch.long)
+        else:
+            d_noise = self.cfg.dur_noise_default if dur_noise is None else float(dur_noise)
+            log_dur = self.variance.sample_log_dur(mu_dur, log_std_dur, dur_noise=d_noise)
 
-        w = (torch.exp(log_dur) - 1.0) * text_mask.squeeze(1) * float(length_scale)
-        if rate_scales is not None:
-            # rate < 1.0 -> медленнее (длиннее), rate > 1.0 -> быстрее (короче)
-            w = w / torch.clamp(rate_scales.to(device), min=0.35, max=2.5)
-        durations = torch.clamp(torch.ceil(w), min=1.0).to(torch.long) * text_mask.squeeze(1).to(torch.long)
+            w = (torch.exp(log_dur) - 1.0) * text_mask.squeeze(1) * float(length_scale)
+            if rate_scales is not None:
+                # rate < 1.0 -> медленнее (длиннее), rate > 1.0 -> быстрее (короче)
+                w = w / torch.clamp(rate_scales.to(device), min=0.35, max=2.5)
+            durations = torch.clamp(torch.ceil(w), min=1.0).to(torch.long) * text_mask.squeeze(1).to(torch.long)
 
-        # Точная длительность явных тегов <pause=350ms> в кадрах
-        if pause_ms is not None:
-            pm = pause_ms.to(device)
-            frames_per_ms = float(self.cfg.sample_rate) / (1000.0 * float(self.cfg.hop_length))
-            pause_frames = torch.clamp(torch.round(pm * frames_per_ms).to(torch.long), min=1)
-            durations = torch.where(pm > 0.0, pause_frames, durations) * text_mask.squeeze(1).to(torch.long)
+            # Точная длительность явных тегов <pause=350ms> в кадрах
+            if pause_ms is not None:
+                pm = pause_ms.to(device)
+                frames_per_ms = float(self.cfg.sample_rate) / (1000.0 * float(self.cfg.hop_length))
+                pause_frames = torch.clamp(torch.round(pm * frames_per_ms).to(torch.long), min=1)
+                durations = torch.where(pm > 0.0, pause_frames, durations) * text_mask.squeeze(1).to(torch.long)
 
         mel_lengths = torch.clamp(durations.sum(dim=1), min=1)
         max_mel_len = int(mel_lengths.max().item())
