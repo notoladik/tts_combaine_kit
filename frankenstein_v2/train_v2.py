@@ -21,6 +21,16 @@ from .config_v2 import AUDIO_PROFILES, FrankensteinV2Config
 from .dataset_v2 import FrankensteinV2Dataset, collate_v2
 from .model_v2 import FrankensteinTTSv2
 
+try:
+    from frankenstein_engine.vocoder_bridge import mel_to_wav_griffin_lim
+except Exception:
+    mel_to_wav_griffin_lim = None
+
+try:
+    from museum_harness.spec_plots import save_mel_attn_preview
+except Exception:
+    save_mel_attn_preview = None
+
 
 def _atomic_save(payload: Dict, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +259,49 @@ def main() -> None:
                 print(f"[v2 VAL | шаг {step:06d}] val_loss={v_loss:.4f} (best={best_val:.4f}){tag}")
                 if tb is not None:
                     tb.add_scalar("val/loss", v_loss, step)
+                try:
+                    vb0 = next(iter(val_loader))
+                    model.eval()
+                    with torch.no_grad():
+                        p0 = vb0["phoneme_ids"][:1].to(device)
+                        l0 = vb0["lang_ids"][:1].to(device)
+                        sid0 = int(vb0["speaker_ids"][0].item())
+                        ref0 = vb0["target_mel"][:1].to(device)
+                        ref_len0 = vb0["mel_lengths"][:1].to(device)
+                        inf0 = model.infer(
+                            p0,
+                            lang_ids=l0,
+                            speaker_id=sid0,
+                            ref_mel=ref0,
+                            ref_mel_lengths=ref_len0,
+                            n_timesteps=12,
+                        )
+                    t_len0 = int(vb0["mel_lengths"][0].item())
+                    target_np = vb0["target_mel"][0, :, :t_len0].cpu().numpy()
+                    pred_np = inf0["mel"][0].cpu().numpy()
+                    attn_np = inf0["attn"][0].cpu().numpy()
+                    if save_mel_attn_preview is not None:
+                        save_mel_attn_preview(
+                            ckpt_dir / "previews" / f"step_{step:06d}.png",
+                            target_np,
+                            pred_np,
+                            attn_np,
+                            0,
+                            step,
+                            title_prefix=f"v2 spk{sid0}",
+                            tb_writer=tb,
+                            tb_tag="val/mel_and_attn",
+                        )
+                    if tb is not None:
+                        if attn_np.ndim == 2:
+                            tb.add_image("val/attn", attn_np[None, :, :], step)
+                        if mel_to_wav_griffin_lim is not None:
+                            wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
+                            tb.add_audio("val/sample_audio", wav_p[None, :], step, sample_rate=cfg.sample_rate)
+                except Exception as exc:
+                    print(f"[v2 VAL preview warn] {exc}")
+                finally:
+                    model.train()
 
             if step % args.save_every == 0 or step == args.max_steps:
                 _atomic_save(_build_payload(include_opt=True), ckpt_dir / "latest.pt")
