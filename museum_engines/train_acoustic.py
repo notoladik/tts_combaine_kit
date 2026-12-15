@@ -19,6 +19,7 @@ from frankenstein_engine.train import save_preview_plot, compute_lr_for_step
 from frankenstein_engine.vocoder_bridge import mel_to_wav_griffin_lim
 from museum_engines.dc_tts import DCTTS
 from museum_engines.tacotron2 import Tacotron2
+from museum_engines.mellotron import Mellotron
 from museum_engines.forward_tacotron import ForwardTacotron
 from museum_engines.glow_tts import MuseumGlowTTS
 
@@ -29,16 +30,18 @@ def build_acoustic_model(arch: str, cfg: FrankensteinConfig) -> torch.nn.Module:
         return DCTTS(cfg)
     if arch == "tacotron2":
         return Tacotron2(cfg)
+    if arch == "mellotron":
+        return Mellotron(cfg)
     if arch == "forward_tacotron":
         return ForwardTacotron(cfg)
     if arch == "glow_tts":
         return MuseumGlowTTS(cfg)
-    raise ValueError(f"Неизвестная архитектура: {arch}. Доступно: dc_tts, tacotron2, forward_tacotron, glow_tts")
+    raise ValueError(f"Неизвестная архитектура: {arch}. Доступно: dc_tts, tacotron2, mellotron, forward_tacotron, glow_tts")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Обучение музейных акустических моделей на PyTorch 2.x")
-    ap.add_argument("--arch", required=True, choices=["dc_tts", "tacotron2", "forward_tacotron", "glow_tts"])
+    ap.add_argument("--arch", required=True, choices=["dc_tts", "tacotron2", "mellotron", "forward_tacotron", "glow_tts"])
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--ckpt-dir", required=True)
     ap.add_argument("--model-name", default="")
@@ -124,6 +127,18 @@ def main():
             if k in cur_state and cur_state[k].shape == v.shape:
                 cur_state[k] = v.to(device)
                 loaded_k += 1
+            elif (
+                args.arch == "mellotron"
+                and k == "attn_rnn.weight_ih"
+                and k in cur_state
+                and cur_state[k].dim() == 2
+                and v.dim() == 2
+                and cur_state[k].size(0) == v.size(0)
+                and cur_state[k].size(1) > v.size(1)
+            ):
+                cur_state[k][:, :v.size(1)] = v.to(device)
+                loaded_k += 1
+                print(f"[mellotron WARM-START] Перенесён префикс {k} ({v.size(1)} -> {cur_state[k].size(1)}) из Tacotron2")
         model.load_state_dict(cur_state)
         b_spks_prev = set(int(x) for x in (b_ck.get("active_speakers") or []))
         b_f0_prev = {int(k): float(v) for k, v in (b_ck.get("speaker_f0_hz") or {}).items()}

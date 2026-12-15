@@ -901,11 +901,11 @@ def synth_museum_engines(
             ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
             arch = ck.get("arch")
             if not arch:
-                for cand in ("dc_tts", "tacotron2", "forward_tacotron"):
+                for cand in ("dc_tts", "tacotron2", "mellotron", "forward_tacotron", "glow_tts"):
                     if cand in run_dir.name.lower():
                         arch = cand
                         break
-            if arch not in ("dc_tts", "tacotron2", "forward_tacotron"):
+            if arch not in ("dc_tts", "tacotron2", "mellotron", "forward_tacotron", "glow_tts"):
                 continue
             m_cfg = FrankensteinConfig(**ck.get("config", {})) if isinstance(ck.get("config"), dict) else cfg
             model = build_acoustic_model(arch, m_cfg).to(dev).eval()

@@ -44,6 +44,7 @@ AVAILABLE_ENGINES = [
     "frankenstein_v2_finetune",
     "museum:dc_tts",
     "museum:tacotron2",
+    "museum:mellotron",
     "museum:forward_tacotron",
     "museum:glow_tts",
     "museum:vits",
