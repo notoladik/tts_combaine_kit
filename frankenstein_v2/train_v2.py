@@ -261,22 +261,21 @@ def main() -> None:
                     tb.add_scalar("val/loss", v_loss, step)
                 try:
                     vb0 = next(iter(val_loader))
+                    t_len0 = int(vb0["mel_lengths"][0].item())
+                    p_len0 = int(vb0["text_lengths"][0].item())
                     model.eval()
                     with torch.no_grad():
-                        p0 = vb0["phoneme_ids"][:1].to(device)
-                        l0 = vb0["lang_ids"][:1].to(device)
+                        p0 = vb0["phoneme_ids"][:1, :p_len0].to(device)
+                        l0 = vb0["lang_ids"][:1, :p_len0].to(device)
                         sid0 = int(vb0["speaker_ids"][0].item())
-                        ref0 = vb0["target_mel"][:1].to(device)
-                        ref_len0 = vb0["mel_lengths"][:1].to(device)
+                        ref0 = vb0["target_mel"][:1, :, :t_len0].to(device)
                         inf0 = model.infer(
                             p0,
                             lang_ids=l0,
                             speaker_id=sid0,
                             ref_mel=ref0,
-                            ref_mel_lengths=ref_len0,
                             n_timesteps=12,
                         )
-                    t_len0 = int(vb0["mel_lengths"][0].item())
                     target_np = vb0["target_mel"][0, :, :t_len0].cpu().numpy()
                     pred_np = inf0["mel"][0].cpu().numpy()
                     attn_np = inf0["attn"][0].cpu().numpy()
