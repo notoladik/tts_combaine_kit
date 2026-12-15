@@ -133,7 +133,7 @@ class RoPEPhonemeEncoder(nn.Module):
             x = (x + blk["ffn"](blk["norm2"](x), text_mask)) * text_mask
         h = self.final_norm(x) * text_mask
         mu, logs = self.proj_prior(h).chunk(2, dim=1)
-        return h, mu * text_mask, torch.clamp(logs, min=-6.0, max=2.0) * text_mask
+        return h, mu * text_mask, torch.clamp(logs, min=-3.0, max=2.0) * text_mask
 
 
 class _GradReverse(torch.autograd.Function):
@@ -252,7 +252,7 @@ class StochasticDurationPredictor(nn.Module):
         x = (h_text.detach() + cond) * text_mask
         dur_stats = self.dur_head(self.dur_conv(x) * text_mask)
         mu_dur = dur_stats[:, 0, :] * text_mask.squeeze(1)
-        log_std = torch.clamp(dur_stats[:, 1, :], min=-3.0, max=0.8) * text_mask.squeeze(1)
+        log_std = torch.clamp(dur_stats[:, 1, :], min=-1.5, max=0.8) * text_mask.squeeze(1)
         f0 = self.pitch_net(x).squeeze(1) * text_mask.squeeze(1)
         en = self.energy_net(x).squeeze(1) * text_mask.squeeze(1)
         return mu_dur, log_std, f0, en

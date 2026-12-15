@@ -65,7 +65,7 @@ def _evaluate(model: FrankensteinTTSv2, val_loader: DataLoader, device: torch.de
     for batch in val_loader:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            out = model.forward_train(**batch, use_ref_style_prob=0.5, inpaint_prob=0.0)
+            out = model.forward_train(**batch, use_ref_style_prob=0.0, inpaint_prob=0.0)
         total += float(out["loss"].item())
         n += 1
         if n >= 16:
