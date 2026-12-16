@@ -212,6 +212,166 @@ def _concat_wav_segments(parts: List[np.ndarray], sr: int, fade_ms: float = 5.0)
     return np.concatenate(cleaned, axis=0)
 
 
+def _mix_wav_segments_with_overlap(
+    parts: List[Tuple[np.ndarray, float, float]],
+    sr: int,
+    fade_ms: float = 8.0,
+) -> np.ndarray:
+    """
+    Склеивает и микширует WAV-сегменты с поддержкой нахлёста (перебивания).
+    parts: список (wav, overlap_sec, duck_tail)
+      - overlap_sec > 0: следующий голос вклинивается на overlap_sec раньше конца предыдущего;
+      - duck_tail: до какой громкости (0.0..1.0) приглушить перекрываемый хвост предыдущего сегмента.
+    """
+    if not parts:
+        return np.zeros(int(0.1 * sr), dtype=np.float32)
+    if len(parts) == 1:
+        return np.asarray(parts[0][0], dtype=np.float32)
+
+    fade_n = max(1, int(sr * fade_ms / 1000.0))
+    cleaned: List[Tuple[np.ndarray, int, float]] = []
+    for wav_raw, ov_sec, duck in parts:
+        arr = np.asarray(wav_raw, dtype=np.float32).copy()
+        if arr.size > 2 * fade_n and np.max(np.abs(arr)) > 1e-6:
+            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            arr[:fade_n] *= ramp
+            arr[-fade_n:] *= ramp[::-1]
+        ov_n = max(0, int(round(max(0.0, float(ov_sec)) * sr)))
+        cleaned.append((arr, ov_n, max(0.0, min(1.0, float(duck)))))
+
+    starts = [0]
+    cur_end = len(cleaned[0][0])
+    for i in range(1, len(cleaned)):
+        prev_len = len(cleaned[i - 1][0])
+        ov_n = min(cleaned[i][1], max(0, int(prev_len * 0.7)))
+        st = max(0, cur_end - ov_n)
+        starts.append(st)
+        cur_end = max(cur_end, st + len(cleaned[i][0]))
+
+    out = np.zeros(cur_end, dtype=np.float32)
+    for i, (arr, ov_n, duck) in enumerate(cleaned):
+        st = starts[i]
+        en = st + len(arr)
+        if i > 0 and ov_n > 0:
+            ov_real = min(ov_n, cur_end - st, len(arr))
+            if ov_real > 0 and duck < 0.99:
+                duck_curve = np.linspace(1.0, duck, ov_real, dtype=np.float32)
+                out[st:st + ov_real] *= duck_curve
+        out[st:en] += arr
+
+    peak = float(np.max(np.abs(out))) if out.size > 0 else 0.0
+    if peak > 0.98:
+        out = out * (0.98 / peak)
+    return out
+
+
+_SPK_TAG_RE = re.compile(
+    r"<\s*(/?)\s*spk\s*:\s*([^>\s]+)(?:\s+([^>]*))?\s*>",
+    flags=re.IGNORECASE,
+)
+
+
+def _parse_overlap_attr(attrs: str) -> Tuple[float, float]:
+    ov_sec = 0.0
+    duck = 0.25
+    if not attrs:
+        return ov_sec, duck
+    ov_m = re.search(
+        r"(?:overlap|ov)\s*=\s*[\"']?([0-9]+(?:\.[0-9]+)?)\s*(ms|s|мс|с)?[\"']?",
+        attrs,
+        flags=re.IGNORECASE,
+    )
+    if ov_m:
+        val = float(ov_m.group(1))
+        unit = (ov_m.group(2) or "").lower()
+        if unit in ("ms", "мс") or (not unit and val > 5.0):
+            ov_sec = val / 1000.0
+        else:
+            ov_sec = val
+    duck_m = re.search(r"duck\s*=\s*[\"']?([0-9]+(?:\.[0-9]+)?)[\"']?", attrs, flags=re.IGNORECASE)
+    if duck_m:
+        duck = max(0.0, min(1.0, float(duck_m.group(1))))
+    return ov_sec, duck
+
+
+def parse_speaker_switch_segments(
+    raw_text: str,
+    default_speaker_id: Optional[int] = None,
+    default_weighting: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Разбирает теги переключения и перебивания дикторов:
+      - <spk:0>привет</spk:0> <spk:3 overlap="0.3">помолчи!</spk:3>
+      - <spk:0>начал первый <spk:3 overlap=0.25>перебил второй
+      - <spk:0:0.5,3:0.5>микс</spk:0> или <spk:random>случайный
+    """
+    text = (raw_text or "").strip()
+    if not text or "<spk:" not in text.lower():
+        return []
+
+    matches = list(_SPK_TAG_RE.finditer(text))
+    if not matches:
+        return []
+
+    segs: List[Dict[str, Any]] = []
+    cur_sid = default_speaker_id
+    cur_w = default_weighting
+    cur_ov = 0.0
+    cur_duck = 0.25
+    pos = 0
+
+    for m in matches:
+        chunk = text[pos:m.start()].strip()
+        if chunk:
+            segs.append({
+                "text": chunk,
+                "speaker_id": cur_sid,
+                "speaker_weighting": cur_w,
+                "overlap": cur_ov,
+                "duck": cur_duck,
+            })
+            cur_ov = 0.0
+
+        is_close = bool(m.group(1))
+        spec = (m.group(2) or "").strip()
+        attrs = (m.group(3) or "").strip()
+
+        if is_close:
+            cur_sid = default_speaker_id
+            cur_w = default_weighting
+            cur_ov = 0.0
+            cur_duck = 0.25
+        else:
+            ov_sec, duck = _parse_overlap_attr(attrs)
+            cur_ov = ov_sec
+            cur_duck = duck
+            if spec.lower().startswith("random"):
+                cur_sid = None
+                cur_w = spec
+            elif ":" in spec or "," in spec:
+                cur_sid = None
+                cur_w = spec.replace(",", " ")
+            else:
+                try:
+                    cur_sid = int(spec)
+                    cur_w = ""
+                except ValueError:
+                    cur_sid = default_speaker_id
+                    cur_w = default_weighting
+        pos = m.end()
+
+    tail = text[pos:].strip()
+    if tail:
+        segs.append({
+            "text": tail,
+            "speaker_id": cur_sid,
+            "speaker_weighting": cur_w,
+            "overlap": cur_ov,
+            "duck": cur_duck,
+        })
+    return [s for s in segs if s["text"]]
+
+
 def parse_speaker_weighting(spec: str) -> Dict[int, float]:
     """Разбирает строку весов (`0:0.5 3:0.5` или `1:1.25 0:-0.25`) в словарь."""
     weights: Dict[int, float] = {}
@@ -244,8 +404,12 @@ def _load_speakers_json_map(speakers_json: Optional[str]) -> Dict[int, str]:
 def resolve_active_speakers_from_ckpt(
     ck: Optional[Dict[str, Any]],
     spk_names: Optional[Dict[int, str]] = None,
+    include_base_in_finetune: bool = False,
 ) -> List[int]:
-    """Извлекает реальный список обученных слотов из чекпоинта и speakers.json без хардкода."""
+    """Извлекает реальный список обученных слотов из чекпоинта и speakers.json без хардкода.
+    Для файнтюнов по умолчанию скрывает базовые слоты 0..4, оставляя только finetune_speaker_id."""
+    if isinstance(ck, dict) and ck.get("finetune_speaker_id") is not None and not include_base_in_finetune:
+        return [int(ck["finetune_speaker_id"])]
     ids = set()
     if isinstance(ck, dict):
         for s in ck.get("active_speakers") or []:
@@ -413,12 +577,61 @@ def synth_single_universal(
     vocoder_config: str = "",
     auto_stress: bool = True,
     device: str = "auto",
+    _allow_spk_tags: bool = True,
 ) -> Dict[str, Any]:
     """
     Универсальная озвучка одной фразы ЛЮБЫМ движком из реестра (или внешним URL/Drive ID).
     Возвращает звук, предсказанный мел (если акустика), реальный мел WAV (всегда), матрицу выравнивания и метаданные.
     """
     import torch
+
+    if _allow_spk_tags and "<spk:" in (raw_text or "").lower():
+        spk_segs = parse_speaker_switch_segments(
+            raw_text, default_speaker_id=speaker_id, default_weighting=speaker_weighting
+        )
+        if spk_segs:
+            cfg = FrankensteinConfig()
+            wav_ov_parts: List[Tuple[np.ndarray, float, float]] = []
+            last_res: Optional[Dict[str, Any]] = None
+            sr_out = cfg.sample_rate
+            stressed_parts: List[str] = []
+            for seg in spk_segs:
+                sub_res = synth_single_universal(
+                    raw_text=seg["text"],
+                    drive_dir=drive_dir,
+                    engine_target=engine_target,
+                    model_select=model_select,
+                    custom_model_source=custom_model_source,
+                    speaker_id=seg["speaker_id"],
+                    morph_speaker_b=morph_speaker_b,
+                    morph_alpha=morph_alpha,
+                    speaker_weighting=seg["speaker_weighting"],
+                    prosody_id=prosody_id,
+                    length_scale=length_scale,
+                    pitch_shift_semitones=pitch_shift_semitones,
+                    noise_scale=noise_scale,
+                    variation_scale=variation_scale,
+                    vocoder_mode=vocoder_mode,
+                    vocoder_source=vocoder_source,
+                    vocoder_config=vocoder_config,
+                    auto_stress=auto_stress,
+                    device=device,
+                    _allow_spk_tags=False,
+                )
+                sr_out = sub_res["sr"]
+                wav_ov_parts.append((sub_res["wav"], seg["overlap"], seg["duck"]))
+                stressed_parts.append(f"[spk:{sub_res.get('speaker_id', seg['speaker_id'])}] {sub_res.get('stressed', seg['text'])}")
+                last_res = sub_res
+            full_wav = _mix_wav_segments_with_overlap(wav_ov_parts, sr_out)
+            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+            base_out = dict(last_res or {})
+            base_out.update({
+                "wav": full_wav,
+                "sr": sr_out,
+                "wav_mel": wav_mel,
+                "stressed": " | ".join(stressed_parts),
+            })
+            return base_out
 
     drive_dir = Path(drive_dir)
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
@@ -791,7 +1004,7 @@ def synth_frankenstein_variants(
             ft_sid = ck.get("finetune_speaker_id")
             m_tag = ck.get("model_name") or cur_pt.stem
 
-            if idx_c > 0 and ft_sid is not None:
+            if ft_sid is not None and speaker_mode != "all_plus_morph" and not custom_weights:
                 slots_to_run = [int(ft_sid)]
             elif speaker_mode == "single":
                 slots_to_run = [int(single_speaker_id) if int(single_speaker_id) in active_ids else active_ids[0]]

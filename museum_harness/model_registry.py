@@ -100,7 +100,11 @@ def inspect_pt_light(pt_path: Path) -> Dict[str, Any]:
                 info["engine"] = "frankenstein"
             info["model_name"] = ck.get("model_name") or ck.get("finetune_voice_name") or ""
             info["finetune_speaker_id"] = ck.get("finetune_speaker_id")
-            info["active_speakers"] = ck.get("active_speakers")
+            if info["finetune_speaker_id"] is not None:
+                info["base_active_speakers"] = ck.get("active_speakers")
+                info["active_speakers"] = [int(info["finetune_speaker_id"])]
+            else:
+                info["active_speakers"] = ck.get("active_speakers")
             info["best_val"] = ck.get("best_val_loss") if "best_val_loss" in ck else ck.get("best_val")
     except Exception:
         pass
