@@ -578,6 +578,12 @@ def synth_single_universal(
     auto_stress: bool = True,
     device: str = "auto",
     _allow_spk_tags: bool = True,
+    v2_n_timesteps: Optional[int] = None,
+    v2_cfg_scale: Optional[float] = None,
+    v2_solver: str = "midpoint",
+    v2_whisper_level: float = 0.0,
+    v2_random_seed: Optional[int] = None,
+    v2_ref_audio: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Универсальная озвучка одной фразы ЛЮБЫМ движком из реестра (или внешним URL/Drive ID).
@@ -617,6 +623,12 @@ def synth_single_universal(
                     auto_stress=auto_stress,
                     device=device,
                     _allow_spk_tags=False,
+                    v2_n_timesteps=v2_n_timesteps,
+                    v2_cfg_scale=v2_cfg_scale,
+                    v2_solver=v2_solver,
+                    v2_whisper_level=v2_whisper_level,
+                    v2_random_seed=v2_random_seed,
+                    v2_ref_audio=v2_ref_audio,
                 )
                 sr_out = sub_res["sr"]
                 wav_ov_parts.append((sub_res["wav"], seg["overlap"], seg["duck"]))
@@ -820,6 +832,18 @@ def synth_single_universal(
                 a = max(0.0, min(1.0, float(morph_alpha)))
                 spk_w = {int(used_sid): 1.0 - a, int(morph_speaker_b): a}
 
+        ref_mel_t = None
+        if v2_ref_audio is not None and str(v2_ref_audio).strip():
+            try:
+                if isinstance(v2_ref_audio, (str, Path)) and Path(str(v2_ref_audio)).is_file():
+                    ref_w, ref_sr = sf.read(str(v2_ref_audio), dtype="float32")
+                    if ref_w.ndim > 1:
+                        ref_w = ref_w.mean(axis=1)
+                    ref_mel_np = extract_canonical_mel_from_wav(ref_w, int(ref_sr), m_cfg)
+                    ref_mel_t = torch.from_numpy(ref_mel_np).unsqueeze(0).to(dev)
+            except Exception as exc:
+                print(f"[v2 ref_audio warn] Не удалось прочитать референс стиля: {exc}")
+
         with torch.no_grad():
             out = tts_v2.infer(
                 torch.tensor([pids], dtype=torch.long, device=dev),
@@ -827,9 +851,15 @@ def synth_single_universal(
                 speaker_id=used_sid,
                 speaker_weights=spk_w or None,
                 active_speaker_ids=active_spks,
+                random_seed=v2_random_seed,
+                ref_mel=ref_mel_t,
                 length_scale=length_scale,
                 pitch_shift_semitones=pitch_shift_semitones,
                 dur_noise=max(0.0, float(noise_scale)),
+                n_timesteps=v2_n_timesteps,
+                cfg_scale=v2_cfg_scale,
+                solver=v2_solver or "midpoint",
+                whisper_level=float(v2_whisper_level or 0.0),
                 rate_scales=torch.tensor([v2_inp["rate_scales"]], dtype=torch.float32, device=dev),
                 pitch_deltas=torch.tensor([v2_inp["pitch_deltas"]], dtype=torch.float32, device=dev),
                 pause_ms=torch.tensor([v2_inp["pause_ms"]], dtype=torch.float32, device=dev),
