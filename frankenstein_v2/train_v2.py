@@ -79,6 +79,22 @@ def _setup_lora_finetune(model: FrankensteinTTSv2, lora_r: int, target_spk: int,
     return model.enable_lora_finetune(new_speaker_id=target_spk, donor_speaker_id=donor_spk)
 
 
+def _load_state_with_vocab_expand(model: FrankensteinTTSv2, state_dict: Dict[str, torch.Tensor]) -> None:
+    """Загружает чекпоинт; если новый словарь шире (например +ARPAbet), переносит старые эмбеддинги."""
+    sd = dict(state_dict)
+    emb_key = "text_enc.emb.weight"
+    if emb_key in sd and hasattr(model.text_enc, "emb"):
+        old_w = sd[emb_key]
+        new_w = model.text_enc.emb.weight
+        if old_w.shape != new_w.shape and old_w.ndim == 2 and new_w.ndim == 2 and old_w.shape[1] == new_w.shape[1]:
+            merged = new_w.detach().clone()
+            n_copy = min(old_w.shape[0], new_w.shape[0])
+            merged[:n_copy] = old_w[:n_copy].to(merged.device, dtype=merged.dtype)
+            sd[emb_key] = merged
+            print(f"[v2 vocab] Перенесены эмбеддинги {n_copy}/{new_w.shape[0]} токенов")
+    model.load_state_dict(sd, strict=False)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Обучение / LoRA-файнтюн FrankensteinTTS v2")
     ap.add_argument("--data-root", required=True, help="Папка с train_manifest.jsonl и val_manifest.jsonl")
@@ -99,6 +115,7 @@ def main() -> None:
     ap.add_argument("--donor-speaker-id", type=int, default=0)
     ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--no-amp", action="store_true")
+    ap.add_argument("--use-en-arpabet", action="store_true", help="Опционально расширить словарь под английский ARPAbet")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -108,7 +125,7 @@ def main() -> None:
     ckpt_dir = Path(args.ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = FrankensteinV2Config(audio_profile=args.audio_profile)
+    cfg = FrankensteinV2Config(audio_profile=args.audio_profile, use_en_arpabet=bool(args.use_en_arpabet))
     model = FrankensteinTTSv2(cfg).to(device)
 
     step = 0
@@ -122,9 +139,13 @@ def main() -> None:
         if base_p.is_file():
             ck = torch.load(str(base_p), map_location="cpu", weights_only=False)
             if isinstance(ck.get("config"), dict) and ck["config"].get("audio_profile"):
-                cfg = FrankensteinV2Config(**ck["config"])
+                ck_cfg = dict(ck["config"])
+                if args.use_en_arpabet:
+                    ck_cfg["use_en_arpabet"] = True
+                    ck_cfg.pop("vocab_size", None)
+                cfg = FrankensteinV2Config(**ck_cfg)
                 model = FrankensteinTTSv2(cfg).to(device)
-            model.load_state_dict(ck["model"], strict=False)
+            _load_state_with_vocab_expand(model, ck["model"])
             print(f"[v2 LoRA] Загружена база: {base_p.name}")
         n_lora = _setup_lora_finetune(model, args.lora_r, args.target_speaker_id, args.donor_speaker_id)
         trainable_n = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -135,9 +156,13 @@ def main() -> None:
         if cand.is_file():
             ck = torch.load(str(cand), map_location="cpu", weights_only=False)
             if isinstance(ck.get("config"), dict) and ck["config"].get("audio_profile"):
-                cfg = FrankensteinV2Config(**ck["config"])
+                ck_cfg = dict(ck["config"])
+                if args.use_en_arpabet:
+                    ck_cfg["use_en_arpabet"] = True
+                    ck_cfg.pop("vocab_size", None)
+                cfg = FrankensteinV2Config(**ck_cfg)
                 model = FrankensteinTTSv2(cfg).to(device)
-            model.load_state_dict(ck["model"], strict=False)
+            _load_state_with_vocab_expand(model, ck["model"])
             step = int(ck.get("step", 0))
             best_val = float(ck.get("best_val", float("inf")))
             resume_opt_state = ck.get("optimizer")

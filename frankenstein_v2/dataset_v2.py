@@ -74,7 +74,12 @@ class FrankensteinV2Dataset(Dataset):
             if not line.strip():
                 continue
             row = json.loads(line)
-            frontend = text_to_v2_inputs(row.get("text", ""))
+            use_en = bool(getattr(self.cfg, "use_en_arpabet", False))
+            frontend = text_to_v2_inputs(
+                row.get("text", ""),
+                english_mode="arpabet" if use_en else "ru_accent",
+                use_en_arpabet=use_en,
+            )
             row["phoneme_ids"] = frontend["phoneme_ids"]
             row["lang_ids"] = frontend["lang_ids"]
             row["speaker_id"] = int(row.get("speaker_id", 0))

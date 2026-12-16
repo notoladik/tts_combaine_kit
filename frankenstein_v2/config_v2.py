@@ -56,6 +56,21 @@ for _idx, _tok in enumerate(_V2_EXTRA):
 SYMBOL_TO_ID_V2 = {s: i for i, s in enumerate(VOCAB_V2_SYMBOLS)}
 ID_TO_SYMBOL_V2 = {i: s for i, s in enumerate(VOCAB_V2_SYMBOLS)}
 
+# Опциональный английский ARPAbet (добавляется в хвост поверх 140 русских токенов — старый претрейн не ломается)
+ARPABET_EN_SYMBOLS = [
+    "<en:AA>", "<en:AE>", "<en:AH>", "<en:AO>", "<en:AW>",
+    "<en:AY>", "<en:EH>", "<en:ER>", "<en:EY>", "<en:IH>",
+    "<en:IY>", "<en:OW>", "<en:OY>", "<en:UH>", "<en:UW>",
+    "<en:B>", "<en:CH>", "<en:D>", "<en:DH>", "<en:F>",
+    "<en:G>", "<en:HH>", "<en:JH>", "<en:K>", "<en:L>",
+    "<en:M>", "<en:N>", "<en:NG>", "<en:P>", "<en:R>",
+    "<en:S>", "<en:SH>", "<en:T>", "<en:TH>", "<en:V>",
+    "<en:W>", "<en:Y>", "<en:Z>", "<en:ZH>",
+]
+VOCAB_V2_EN_SYMBOLS = list(VOCAB_V2_SYMBOLS) + list(ARPABET_EN_SYMBOLS)
+SYMBOL_TO_ID_V2_EN = {s: i for i, s in enumerate(VOCAB_V2_EN_SYMBOLS)}
+ID_TO_SYMBOL_V2_EN = {i: s for i, s in enumerate(VOCAB_V2_EN_SYMBOLS)}
+
 
 @dataclass
 class FrankensteinV2Config:
@@ -71,6 +86,7 @@ class FrankensteinV2Config:
 
     # Словарь и таблица голосов / стилей (убраны bw_emb и костыли 16 кГц)
     vocab_size: int = 140
+    use_en_arpabet: bool = False
     n_speakers: int = 128
     n_langs: int = 8
 
@@ -103,6 +119,8 @@ class FrankensteinV2Config:
     lora_alpha: float = 16.0
 
     def __post_init__(self):
+        if self.use_en_arpabet:
+            self.vocab_size = max(int(self.vocab_size), len(VOCAB_V2_EN_SYMBOLS))
         if self.audio_profile in AUDIO_PROFILES:
             prof = AUDIO_PROFILES[self.audio_profile]
             self.sample_rate = int(prof["sample_rate"])

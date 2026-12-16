@@ -795,7 +795,12 @@ def synth_single_universal(
             ft_s = ck.get("finetune_speaker_id")
             used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
 
-        v2_inp = text_to_v2_inputs(text_in)
+        use_en = bool(getattr(m_cfg, "use_en_arpabet", False))
+        v2_inp = text_to_v2_inputs(
+            text_in,
+            english_mode="arpabet" if use_en else "ru_accent",
+            use_en_arpabet=use_en,
+        )
         phon_str = v2_inp["phoneme_str"]
         pids = v2_inp["phoneme_ids"]
         lids = v2_inp["lang_ids"]
