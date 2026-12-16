@@ -303,25 +303,26 @@ def run_singing_synth(
     bm = float(base_midi_str) if (base_midi_str or "").strip() else None
     t0 = time.perf_counter()
     res = synthesize_ust(
-        ust_path=Path(ust_file),
         tts_v2=tts_v2,
         cfg=m_cfg,
-        vocoder=voc,
+        ust_path=Path(ust_file),
         speaker_id=int(speaker_id),
         part_index=int(part_index),
         base_midi=bm,
-        pitch_shift=float(pitch_shift),
+        pitch_shift_semitones=float(pitch_shift),
         n_timesteps=int(n_timesteps),
         cfg_scale=float(cfg_scale),
-        device=dev,
+        device=torch.device(dev),
     )
+    wav = voc.decode(res["mel"])
+    sr = int(m_cfg.sample_rate)
     elapsed = time.perf_counter() - t0
 
     ts = time.strftime("%Y%m%d_%H%M%S")
     wav_path = OUT_DIR / f"sing_{ts}.wav"
-    sf.write(str(wav_path), res["wav"], int(res["sr"]))
+    sf.write(str(wav_path), wav, sr)
 
-    dur = len(res["wav"]) / max(1, int(res["sr"]))
+    dur = len(wav) / max(1, sr)
     info = (
         f"Спето за {elapsed:.2f} с (длительность {dur:.2f} с, RTF={elapsed / max(0.01, dur):.2f}x)\n"
         f"Нот: {res['notes_count']} | Опорная нота MIDI: {res['base_midi']}\n"
