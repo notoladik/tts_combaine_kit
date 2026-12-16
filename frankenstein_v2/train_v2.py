@@ -82,10 +82,10 @@ def _setup_lora_finetune(model: FrankensteinTTSv2, lora_r: int, target_spk: int,
 def _load_state_with_vocab_expand(model: FrankensteinTTSv2, state_dict: Dict[str, torch.Tensor]) -> None:
     """Загружает чекпоинт; если новый словарь шире (например +ARPAbet), переносит старые эмбеддинги."""
     sd = dict(state_dict)
-    emb_key = "text_enc.emb.weight"
-    if emb_key in sd and hasattr(model.text_enc, "emb"):
+    emb_key = "encoder.emb.weight"
+    if emb_key in sd and hasattr(model.encoder, "emb"):
         old_w = sd[emb_key]
-        new_w = model.text_enc.emb.weight
+        new_w = model.encoder.emb.weight
         if old_w.shape != new_w.shape and old_w.ndim == 2 and new_w.ndim == 2 and old_w.shape[1] == new_w.shape[1]:
             merged = new_w.detach().clone()
             n_copy = min(old_w.shape[0], new_w.shape[0])
