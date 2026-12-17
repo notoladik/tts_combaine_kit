@@ -292,7 +292,7 @@ class ModularVocoderBridge:
             self.pt_kind = "onnx"
             return
 
-        if mode == "museum_vocoder_pt" and museum_vocoder_ckpt:
+        if mode in ("museum_vocoder_pt", "vocos_ckpt", "nsf_hifigan_pt") and museum_vocoder_ckpt:
             self._load_museum_vocoder_pt(museum_vocoder_ckpt, device)
         elif mode == "auto" and museum_vocoder_ckpt and Path(museum_vocoder_ckpt).exists():
             self._load_museum_vocoder_pt(museum_vocoder_ckpt, device)
@@ -446,23 +446,53 @@ class ModularVocoderBridge:
         self.pt_device = dev
 
     def _load_museum_vocoder_pt(self, ckpt_source: str, device: str):
+        import hashlib
         import torch
         from museum_engines.gan_vocoders import build_vocoder_generator
 
         cache_dir = Path("/content/vocoder_cache") if Path("/content").exists() else Path("vocoder_cache")
         ckpt_p = resolve_remote_or_local_file(ckpt_source, cache_dir, "museum_vocoder.pt")
         dev = self._pick_device(device)
-        ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+
+        # Тренировочные чекпоинты вокодеров весят 800-900 МБ из-за дискриминаторов и AdamW.
+        # Вырезаем один генератор в локальный кэш vocoder_cache/gen_only_*.pt — следующие запуски летят за ~0.2 с!
+        gen_cache_p: Optional[Path] = None
+        try:
+            st = ckpt_p.stat()
+            if st.st_size > 80 * 1024 * 1024:
+                sig = f"{ckpt_p.resolve()}|{st.st_size}|{int(st.st_mtime)}".encode("utf-8", errors="ignore")
+                h = hashlib.md5(sig).hexdigest()[:12]
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                gen_cache_p = cache_dir / f"gen_only_{ckpt_p.parent.name}_{h}.pt"
+        except Exception:
+            gen_cache_p = None
+
+        if gen_cache_p is not None and gen_cache_p.is_file():
+            ck = torch.load(str(gen_cache_p), map_location=dev, weights_only=False)
+        else:
+            ck = torch.load(str(ckpt_p), map_location=dev, weights_only=False)
+
         arch = ck.get("arch")
         if not arch:
             parent_name = ckpt_p.parent.name.lower()
-            for cand in ("hifigan_v1", "hifigan_v2", "istftnet", "waveglow", "vocos", "melgan", "pwg"):
+            for cand in ("nsf_hifigan", "hifigan_v1", "hifigan_v2", "istftnet", "waveglow", "vocos", "melgan", "pwg"):
                 if cand in parent_name:
                     arch = cand
                     break
             arch = arch or "vocos"
+
+        gen_sd = ck.get("gen", ck.get("model", ck))
+        if gen_cache_p is not None and not gen_cache_p.is_file() and isinstance(gen_sd, dict):
+            try:
+                tmp_p = gen_cache_p.with_suffix(".tmp")
+                torch.save({"arch": arch, "gen": {k: v.detach().cpu() for k, v in gen_sd.items()}}, str(tmp_p))
+                tmp_p.replace(gen_cache_p)
+                print(f"[vocoder] Сохранён лёгкий локальный кэш генератора: {gen_cache_p.name}")
+            except Exception as exc:
+                print(f"[vocoder warn] Не удалось сохранить локальный кэш генератора: {exc}")
+
         gen = build_vocoder_generator(arch, n_mels=self.cfg.n_mels).to(dev).eval()
-        gen.load_state_dict(ck.get("gen", ck.get("model", ck)))
+        gen.load_state_dict(gen_sd)
         self.pt_model = gen
         self.pt_kind = f"museum_vocoder:{arch}"
         self.pt_device = dev

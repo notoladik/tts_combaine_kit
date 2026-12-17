@@ -528,13 +528,23 @@ class OTCFMDecoder(nn.Module):
             base_noise = x.clone()
             x = torch.where(keep.expand_as(x) > 0, base_noise, x)
 
+        use_cfg = abs(float(cfg_scale) - 1.0) > 1e-4
+        if use_cfg:
+            h_cat = torch.cat([h_frame, zero_h], dim=0)
+            c_cat = torch.cat([cond_vec, zero_c], dim=0)
+            m_cat = torch.cat([frame_mask, frame_mask], dim=0)
+            ctx_cat = torch.cat([mel_ctx, mel_ctx], dim=0)
+            span_cat = torch.cat([span_mask, span_mask], dim=0)
+
         def _vel(x_cur: torch.Tensor, t_scalar: float) -> torch.Tensor:
-            t_vec = torch.full((b,), t_scalar, device=device, dtype=x.dtype)
-            v_cond = self.forward_velocity(x_cur, t_vec, h_frame, cond_vec, frame_mask, mel_ctx, span_mask)
-            if abs(cfg_scale - 1.0) > 1e-4:
-                v_uncond = self.forward_velocity(x_cur, t_vec, zero_h, zero_c, frame_mask, mel_ctx, span_mask)
+            if use_cfg:
+                x_cat = torch.cat([x_cur, x_cur], dim=0)
+                t_cat = torch.full((b * 2,), t_scalar, device=device, dtype=x.dtype)
+                v_cat = self.forward_velocity(x_cat, t_cat, h_cat, c_cat, m_cat, ctx_cat, span_cat)
+                v_cond, v_uncond = v_cat.chunk(2, dim=0)
                 return v_uncond + float(cfg_scale) * (v_cond - v_uncond)
-            return v_cond
+            t_vec = torch.full((b,), t_scalar, device=device, dtype=x.dtype)
+            return self.forward_velocity(x_cur, t_vec, h_frame, cond_vec, frame_mask, mel_ctx, span_mask)
 
         for i in range(steps):
             t0 = i * dt

@@ -29,10 +29,11 @@ import torch
 
 from frankenstein_engine.config import FrankensteinConfig
 from museum_harness.infer_custom_text import (
+    _inspect_pt_cached,
+    load_cached_v2_model,
     resolve_active_speakers_from_ckpt,
     synth_single_universal,
 )
-from museum_harness.model_registry import inspect_pt_light
 from museum_harness.spec_plots import save_mel_attn_preview
 
 
@@ -43,9 +44,6 @@ DEFAULT_DRIVE_DIR = (
 )
 OUT_DIR = ROOT_DIR / "eval_outputs" / "pc_gui"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-_MODEL_META_CACHE: Dict[str, Dict[str, Any]] = {}
-_VOCODER_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
 
 
 def fast_scan_models(base_dir_str: str) -> List[str]:
@@ -116,16 +114,21 @@ def fast_scan_vocoders(base_dir_str: str) -> List[str]:
     return found
 
 
-def inspect_selected_model(model_path: str) -> str:
+def inspect_selected_model(model_path: str, fast_only: bool = False) -> str:
     mp = (model_path or "").strip()
     if not mp:
         return "Модель не выбрана (будет использован auto-подбор)."
     p = Path(mp)
     if not p.exists():
         return f"Источник задан вручную/URL: {mp}"
-    if mp not in _MODEL_META_CACHE:
-        _MODEL_META_CACHE[mp] = inspect_pt_light(p)
-    meta = _MODEL_META_CACHE[mp]
+    if fast_only:
+        try:
+            sz_mb = round(p.stat().st_size / (1024 * 1024), 1)
+            if sz_mb > 80.0:
+                return f"Файл: {p.name} ({sz_mb} МБ) — метаданные загрузятся при выборе или озвучке."
+        except Exception:
+            pass
+    meta = _inspect_pt_cached(p)
     eng = meta.get("engine", "?")
     step = meta.get("step", "?")
     bval = meta.get("best_val")
@@ -274,22 +277,14 @@ def run_singing_synth(
     if not mp or not Path(mp).is_file():
         raise gr.Error("Выберите чекпоинт Frankenstein v2 (.pt) для пения!")
 
-    from frankenstein_v2.config_v2 import FrankensteinV2Config
-    from frankenstein_v2.model_v2 import FrankensteinTTSv2
     from frankenstein_v2.singing_v2 import synthesize_ust
     from museum_harness.infer_custom_text import build_smart_vocoder_bridge
 
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device_choice == "auto" else device_choice
-    ck = torch.load(mp, map_location=dev, weights_only=False)
-    if ck.get("version") != 2:
-        raise gr.Error("Пение через singing_v2 поддерживается только для моделей Frankenstein v2!")
-
-    m_cfg = FrankensteinV2Config(**ck.get("config", {}))
-    tts_v2 = FrankensteinTTSv2(m_cfg).to(dev).eval()
-    if ck.get("is_lora"):
-        ft_s = int(ck.get("finetune_speaker_id") or 5)
-        tts_v2.enable_lora_finetune(new_speaker_id=ft_s, donor_speaker_id=0)
-    tts_v2.load_state_dict(ck["model"], strict=False)
+    try:
+        tts_v2, m_cfg, _, _ = load_cached_v2_model(Path(mp), dev)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
 
     drive_dir = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
     voc = build_smart_vocoder_bridge(
@@ -346,7 +341,12 @@ def run_vocoder_benchmark(base_dir_str: str, modes_selected: List[str], vocoder_
         try:
             t0 = time.perf_counter()
             voc = build_smart_vocoder_bridge(
-                drive_dir, cfg, vocoder_mode=m, vocoder_source=(vocoder_source or "").strip(), device=dev
+                drive_dir,
+                cfg,
+                vocoder_mode=m,
+                vocoder_source=(vocoder_source or "").strip(),
+                device=dev,
+                use_cache=False,
             )
             t_load = time.perf_counter() - t0
             t1 = time.perf_counter()
@@ -354,7 +354,8 @@ def run_vocoder_benchmark(base_dir_str: str, modes_selected: List[str], vocoder_
             t_dec = time.perf_counter() - t1
             dur = len(wav) / float(cfg.sample_rate)
             rtf = t_dec / max(0.01, dur)
-            lines.append(f"- {m}: загрузка {t_load:.2f} с | синтез {t_dec:.3f} с | RTF = {rtf:.3f}x")
+            real_kind = voc.pt_kind or "griffin_lim"
+            lines.append(f"- {m} ({real_kind}): загрузка {t_load:.2f} с | синтез {t_dec:.3f} с | RTF = {rtf:.3f}x")
         except Exception as exc:
             lines.append(f"- {m}: ошибка ({exc})")
     return "\n".join(lines)
@@ -423,7 +424,7 @@ def build_app() -> gr.Blocks:
                     )
                 model_info_out = gr.Textbox(
                     label="Сведения о выбранной модели",
-                    value=inspect_selected_model(first_m) if first_m else "",
+                    value=inspect_selected_model(first_m, fast_only=True) if first_m else "",
                     interactive=False,
                 )
                 custom_src_in = gr.Textbox(
@@ -459,9 +460,9 @@ def build_app() -> gr.Blocks:
                             type="filepath",
                         )
                         with gr.Column():
-                            v2_cfg_in = gr.Slider(label="Сила подсказки (cfg_scale)", minimum=0.5, maximum=5.0, step=0.1, value=1.5)
-                            v2_steps_in = gr.Slider(label="Шаги OT-CFM (меньше = быстрее на CPU)", minimum=4, maximum=32, step=2, value=12)
-                            v2_solver_in = gr.Dropdown(label="Решатель ODE", choices=["midpoint", "euler"], value="midpoint")
+                            v2_cfg_in = gr.Slider(label="Сила подсказки (cfg_scale: 1.0 быстрее в 2x)", minimum=0.5, maximum=5.0, step=0.1, value=1.5)
+                            v2_steps_in = gr.Slider(label="Шаги OT-CFM (меньше = быстрее на CPU)", minimum=4, maximum=32, step=2, value=10)
+                            v2_solver_in = gr.Dropdown(label="Решатель ODE (euler в 2x быстрее на CPU)", choices=["euler", "midpoint"], value="euler")
                     with gr.Row():
                         noise_in = gr.Slider(label="Разброс длительности / шума (dur_noise / noise_scale)", minimum=0.0, maximum=1.2, step=0.05, value=0.35)
                         v2_whisp_in = gr.Slider(label="Общий уровень шёпота (whisper_level)", minimum=0.0, maximum=1.0, step=0.05, value=0.0)
@@ -515,7 +516,7 @@ def build_app() -> gr.Blocks:
                     sing_pitch_in = gr.Slider(label="Сдвиг тональности (полутоны)", minimum=-12.0, maximum=12.0, step=1.0, value=0.0)
                     sing_base_midi_in = gr.Textbox(label="Опорная нота MIDI (пусто = авто)", placeholder="например 60")
                 with gr.Row():
-                    sing_steps_in = gr.Slider(label="Шаги OT-CFM", minimum=4, maximum=32, step=2, value=16)
+                    sing_steps_in = gr.Slider(label="Шаги OT-CFM", minimum=4, maximum=32, step=2, value=12)
                     sing_cfg_in = gr.Slider(label="cfg_scale", minimum=0.5, maximum=5.0, step=0.1, value=1.5)
                     sing_voc_in = gr.Dropdown(
                         label="Вокодер",
