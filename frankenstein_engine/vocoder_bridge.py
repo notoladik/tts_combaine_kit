@@ -2,7 +2,7 @@
 """
 vocoder_bridge.py — Мост вокодеров для «Музея» и «Франкенштейна» (22050 Гц, 80 мел-каналов, hop=256).
 
-Поддерживает 6 режимов (согласно 01_engines_and_vocoders_matrix.txt):
+Поддерживает 6+ режимов (BigVGAN v2, обученные PyTorch-вокодеры Vocos/NSF-HiFiGAN/HiFi-GAN, ONNX, WORLD, WaveGlow, Griffin-Lim):
 1. `bigvgan_pt` — готовый студийный `nvidia/bigvgan_v2_22khz_80band_256x` (совпадает 1-в-1 с 22050 Гц / 80 мел / hop=256!);
 2. `onnx` — ONNX-вокодер (Vocos / HiFi-GAN v1-v3 / ParallelWaveGAN / MelGAN в `.onnx`) — летает на домашнем CPU;
 3. `hifigan_pt` — PyTorch HiFi-GAN (`jik876/hifi-gan`, чекпоинт `.pt`/`g_...` + `config.json` локально, с Google Drive ID или URL);
