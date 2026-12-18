@@ -11,9 +11,12 @@ ARPAbet/IPA, пение .ust/.ustx) и всех остальных движко�
 """
 
 import argparse
+import importlib.util
 import os
+import subprocess
 import sys
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +38,12 @@ from museum_harness.infer_custom_text import (
     synth_single_universal,
 )
 from museum_harness.spec_plots import save_mel_attn_preview
+from pc_tools.tb_reader import (
+    discover_tb_runs,
+    list_run_previews_and_audio,
+    load_tb_run,
+    render_scalars_plot,
+)
 
 
 DEFAULT_DRIVE_DIR = (
@@ -366,6 +375,129 @@ def append_tag(cur_text: str, snippet: str) -> str:
     return f"{cur} {snippet}".strip() if cur else snippet
 
 
+_TB_NATIVE_PROC = None
+
+
+def _tb_scan_runs(base_dir_str: str):
+    base = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
+    runs = discover_tb_runs(base)
+    names = list(runs.keys())
+    default_sel = names[:2] if names else []
+    tags = _tb_collect_tags(base_dir_str, default_sel)
+    default_tags = [t for t in ("val/cfm", "val/mel_l1", "val/loss", "val/dur", "train/loss") if t in tags][:4]
+    if not default_tags:
+        default_tags = tags[:4]
+    first_media = names[0] if names else ""
+    status = f"Найдено запусков TensorBoard: **{len(names)}** в `{base}`" if names else f"Файлы `events.out.tfevents.*` в `{base}` не найдены."
+    return (
+        gr.update(choices=names, value=default_sel),
+        gr.update(choices=tags, value=default_tags),
+        gr.update(choices=names, value=first_media),
+        status,
+    )
+
+
+def _tb_collect_tags(base_dir_str: str, selected_runs: List[str]) -> List[str]:
+    base = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
+    runs = discover_tb_runs(base)
+    tag_set = set()
+    for rname in (selected_runs or []):
+        if rname in runs:
+            tag_set.update(load_tb_run(runs[rname], include_media=False)["scalars"].keys())
+    return sorted(tag_set)
+
+
+def _tb_update_tags(base_dir_str: str, selected_runs: List[str], cur_tags: List[str]):
+    tags = _tb_collect_tags(base_dir_str, selected_runs)
+    kept = [t for t in (cur_tags or []) if t in tags]
+    if not kept:
+        kept = [t for t in ("val/cfm", "val/mel_l1", "val/loss", "val/dur", "train/loss") if t in tags][:4] or tags[:4]
+    return gr.update(choices=tags, value=kept)
+
+
+def _tb_apply_preset(base_dir_str: str, selected_runs: List[str], preset: str):
+    tags = _tb_collect_tags(base_dir_str, selected_runs)
+    if preset == "val":
+        picked = [t for t in tags if t.startswith("val/") or "val_" in t][:6]
+    elif preset == "lr":
+        picked = [t for t in tags if "lr" in t.lower() or "epoch" in t.lower() or "gap" in t.lower()][:6]
+    else:
+        picked = [t for t in ("train/loss", "val/loss", "val/cfm", "val/mel_l1", "val/dur", "train/mel_post") if t in tags][:6]
+    if not picked:
+        picked = tags[:4]
+    return gr.update(choices=tags, value=picked)
+
+
+def _tb_render(base_dir_str: str, selected_runs: List[str], selected_tags: List[str], smoothing: float, log_y: bool):
+    base = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
+    runs = discover_tb_runs(base)
+    tags_avail = _tb_collect_tags(base_dir_str, selected_runs)
+    tags_use = [t for t in (selected_tags or []) if t in tags_avail]
+    if not tags_use:
+        tags_use = [t for t in ("val/cfm", "val/mel_l1", "val/loss", "val/dur", "train/loss") if t in tags_avail][:4] or tags_avail[:4]
+    out_png = OUT_DIR / "tb_cache" / f"plot_{int(time.time() * 1000)}.png"
+    img_p, summary = render_scalars_plot(
+        run_dirs=runs,
+        selected_runs=selected_runs or [],
+        selected_tags=tags_use,
+        smoothing=float(smoothing),
+        log_y=bool(log_y),
+        out_png=out_png,
+    )
+    return (str(img_p) if img_p is not None else None), summary, gr.update(choices=tags_avail, value=tags_use)
+
+
+def _tb_load_media(base_dir_str: str, run_name: str):
+    base = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
+    runs = discover_tb_runs(base)
+    if not run_name or run_name not in runs:
+        return gr.update(choices=[], value=None), None, gr.update(choices=[], value=None), None, "Выберите запуск."
+    imgs, auds = list_run_previews_and_audio(runs[run_name], OUT_DIR / "tb_cache")
+    last_img = imgs[-1] if imgs else None
+    last_aud = auds[-1] if auds else None
+    img_path = last_img.split(" || ", 1)[1] if last_img else None
+    aud_path = last_aud.split(" || ", 1)[1] if last_aud else None
+    msg = f"Запуск `{run_name}`: найдено **{len(imgs)}** картинок и **{len(auds)}** аудио-превью."
+    return (
+        gr.update(choices=imgs, value=last_img),
+        img_path,
+        gr.update(choices=auds, value=last_aud),
+        aud_path,
+        msg,
+    )
+
+
+def _tb_pick_media(entry: Optional[str]) -> Optional[str]:
+    if not entry or " || " not in entry:
+        return None
+    p = entry.split(" || ", 1)[1]
+    return p if Path(p).is_file() else None
+
+
+def _tb_launch_native(base_dir_str: str) -> str:
+    global _TB_NATIVE_PROC
+    if importlib.util.find_spec("tensorboard") is None:
+        return (
+            "Пакет `tensorboard` не установлен на ПК (встроенный просмотрщик выше работает без него!). "
+            "Если нужен классический веб-TensorBoard, установи один раз: `pip install tensorboard`."
+        )
+    base = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
+    logdir = (base / "museum_runs") if (base / "museum_runs").is_dir() else base
+    if _TB_NATIVE_PROC is None or _TB_NATIVE_PROC.poll() is not None:
+        _TB_NATIVE_PROC = subprocess.Popen(
+            [sys.executable, "-m", "tensorboard.main", "--logdir", str(logdir), "--host", "127.0.0.1", "--port", "6006"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+    url = "http://127.0.0.1:6006"
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    return f"Классический TensorBoard запущен для `{logdir}` → {url}"
+
+
 def build_app() -> gr.Blocks:
     init_models = fast_scan_models(DEFAULT_DRIVE_DIR)
     init_vocs = fast_scan_vocoders(DEFAULT_DRIVE_DIR)
@@ -411,6 +543,7 @@ def build_app() -> gr.Blocks:
                             "frankenstein",
                             "frankenstein_finetune",
                             "frankenstein_onnx",
+                            "museum:dc_tts",
                             "museum:tacotron2",
                             "museum:mellotron",
                             "museum:forward_tacotron",
@@ -537,6 +670,67 @@ def build_app() -> gr.Blocks:
                 bench_btn = gr.Button("Запустить замер скорости", variant="primary")
                 bench_out = gr.Textbox(label="Результаты замера", lines=7, interactive=False)
 
+            with gr.Tab("4. TensorBoard и графики обучения"):
+                gr.Markdown(
+                    "Локальный просмотрщик логов `events.out.tfevents.*` прямо с диска `S:` или локальной папки — "
+                    "**работает без установки TensorFlow/TensorBoard**! Графики лоссов, сравнение нескольких запусков, "
+                    "спектрограммы/внимание и аудио-превью с валидации."
+                )
+                init_tb_runs = list(discover_tb_runs(Path(DEFAULT_DRIVE_DIR)).keys())
+                with gr.Row():
+                    tb_scan_btn = gr.Button("Сканировать tb_logs", variant="secondary", scale=1)
+                    tb_preset_loss_btn = gr.Button("Пресет: Loss (train+val)", scale=1)
+                    tb_preset_val_btn = gr.Button("Пресет: Все val/*", scale=1)
+                    tb_preset_lr_btn = gr.Button("Пресет: LR и эпохи", scale=1)
+                    tb_native_btn = gr.Button("Открыть классический TensorBoard (:6006)", scale=1)
+                tb_status_md = gr.Markdown(
+                    f"Найдено запусков TensorBoard: **{len(init_tb_runs)}** (нажмите «Построить графики»)."
+                )
+                with gr.Row():
+                    tb_runs_cb = gr.CheckboxGroup(
+                        label="Запуски (можно выбрать несколько для сравнения)",
+                        choices=init_tb_runs,
+                        value=init_tb_runs[:1],
+                    )
+                with gr.Row():
+                    tb_tags_dd = gr.Dropdown(
+                        label="Метрики (до 6 на один экран)",
+                        choices=[],
+                        value=[],
+                        multiselect=True,
+                        scale=3,
+                    )
+                    tb_smooth_sl = gr.Slider(
+                        label="Сглаживание (EMA)",
+                        minimum=0.0,
+                        maximum=0.95,
+                        step=0.05,
+                        value=0.6,
+                        scale=1,
+                    )
+                    tb_logy_cb = gr.Checkbox(label="Лог. ось Y", value=False, scale=1)
+                tb_plot_btn = gr.Button("Построить графики", variant="primary")
+                tb_plot_out = gr.Image(label="Графики обучения", type="filepath")
+                tb_stats_md = gr.Markdown()
+
+                gr.Markdown("---\n### Превью спектрограмм, внимания и аудио из логов")
+                with gr.Row():
+                    tb_media_run_dd = gr.Dropdown(
+                        label="Запуск для просмотра картинок и аудио",
+                        choices=init_tb_runs,
+                        value=(init_tb_runs[0] if init_tb_runs else None),
+                        scale=3,
+                    )
+                    tb_load_media_btn = gr.Button("Загрузить превью и аудио", variant="secondary", scale=1)
+                tb_media_status_md = gr.Markdown()
+                with gr.Row():
+                    with gr.Column():
+                        tb_img_dd = gr.Dropdown(label="Картинка (спектрограмма / внимание по шагам)", choices=[])
+                        tb_img_out = gr.Image(label="Превью валидации", type="filepath")
+                    with gr.Column():
+                        tb_aud_dd = gr.Dropdown(label="Аудио-превью валидации по шагам", choices=[])
+                        tb_aud_out = gr.Audio(label="Звук из TensorBoard", type="filepath")
+
         # События кнопок вставки тегов
         btn_spk.click(lambda t: append_tag(t, '<spk:0>Я хотел сказать, что</spk:0> <spk:3 overlap="0.3">хватит уже!</spk:3>'), text_in, text_in)
         btn_whisp.click(lambda t: append_tag(t, "<whisper>по секрету скажу</whisper>"), text_in, text_in)
@@ -580,6 +774,56 @@ def build_app() -> gr.Blocks:
             inputs=[base_dir_in, bench_modes_in, voc_src_in, device_in],
             outputs=[bench_out],
         )
+
+        # События вкладки 4 (TensorBoard)
+        tb_scan_btn.click(
+            _tb_scan_runs,
+            inputs=[base_dir_in],
+            outputs=[tb_runs_cb, tb_tags_dd, tb_media_run_dd, tb_status_md],
+        )
+        tb_runs_cb.change(
+            _tb_update_tags,
+            inputs=[base_dir_in, tb_runs_cb, tb_tags_dd],
+            outputs=[tb_tags_dd],
+        )
+        tb_preset_loss_btn.click(
+            lambda b, r: _tb_apply_preset(b, r, "loss"),
+            inputs=[base_dir_in, tb_runs_cb],
+            outputs=[tb_tags_dd],
+        )
+        tb_preset_val_btn.click(
+            lambda b, r: _tb_apply_preset(b, r, "val"),
+            inputs=[base_dir_in, tb_runs_cb],
+            outputs=[tb_tags_dd],
+        )
+        tb_preset_lr_btn.click(
+            lambda b, r: _tb_apply_preset(b, r, "lr"),
+            inputs=[base_dir_in, tb_runs_cb],
+            outputs=[tb_tags_dd],
+        )
+        tb_plot_btn.click(
+            _tb_render,
+            inputs=[base_dir_in, tb_runs_cb, tb_tags_dd, tb_smooth_sl, tb_logy_cb],
+            outputs=[tb_plot_out, tb_stats_md, tb_tags_dd],
+        )
+        tb_smooth_sl.release(
+            _tb_render,
+            inputs=[base_dir_in, tb_runs_cb, tb_tags_dd, tb_smooth_sl, tb_logy_cb],
+            outputs=[tb_plot_out, tb_stats_md, tb_tags_dd],
+        )
+        tb_logy_cb.change(
+            _tb_render,
+            inputs=[base_dir_in, tb_runs_cb, tb_tags_dd, tb_smooth_sl, tb_logy_cb],
+            outputs=[tb_plot_out, tb_stats_md, tb_tags_dd],
+        )
+        tb_load_media_btn.click(
+            _tb_load_media,
+            inputs=[base_dir_in, tb_media_run_dd],
+            outputs=[tb_img_dd, tb_img_out, tb_aud_dd, tb_aud_out, tb_media_status_md],
+        )
+        tb_img_dd.change(_tb_pick_media, inputs=[tb_img_dd], outputs=[tb_img_out])
+        tb_aud_dd.change(_tb_pick_media, inputs=[tb_aud_dd], outputs=[tb_aud_out])
+        tb_native_btn.click(_tb_launch_native, inputs=[base_dir_in], outputs=[tb_status_md])
 
     return demo
 

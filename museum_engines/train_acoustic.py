@@ -136,7 +136,13 @@ def main():
     resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
     if args.start_from != "fresh" and resume_p.exists():
         ck = torch.load(str(resume_p), map_location=device, weights_only=False)
-        model.load_state_dict(ck["model"])
+        try:
+            model.load_state_dict(ck["model"])
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"[{args.arch}] Чекпоинт {resume_p.name} от старой ревизии архитектуры несовместим с новой версией "
+                f"(например, обновлённый dc_tts r=4+SSRN). Запусти обучение с `--start-from fresh`!"
+            ) from exc
         if "optimizer" in ck:
             optimizer.load_state_dict(ck["optimizer"])
         step = int(ck.get("step", 0))
