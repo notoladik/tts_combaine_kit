@@ -113,6 +113,12 @@ def inspect_pt_light(pt_path: Path) -> Dict[str, Any]:
 
 def _guess_museum_engine(dir_name: str, ckpt_path: Path) -> str:
     base = dir_name.split("__", 1)[0].lower()
+    for suf in ("_22k_80mel", "_24k_100mel", "_44k_128mel"):
+        if base.endswith(suf):
+            base = base[: -len(suf)]
+            break
+    if base == "frankenstein_v2":
+        return "frankenstein_v2"
     if base.startswith("museum_"):
         return "museum:" + base[len("museum_"):]
     if base.startswith("legacy_"):

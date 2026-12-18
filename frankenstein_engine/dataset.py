@@ -5,9 +5,10 @@ dataset.py — Загрузчик датасета для Colab с предра�
 """
 
 import json
+import math
 from pathlib import Path
 from collections import Counter
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -19,9 +20,33 @@ from .frontend_ru import text_to_phonemes_and_ids
 from .mel_and_mask import CanonicalMelExtractor, extract_f0_semitones_and_energy
 
 
+def _resample_if_needed(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    if int(orig_sr) == int(target_sr) or audio.size == 0:
+        return audio
+    from scipy.signal import resample_poly
+    g = math.gcd(int(orig_sr), int(target_sr))
+    return resample_poly(audio, int(target_sr) // g, int(orig_sr) // g).astype(np.float32)
+
+
+def _feature_cache_paths(wav_path: Path, cfg: FrankensteinConfig) -> Tuple[Path, Path, Path]:
+    prof = str(getattr(cfg, "audio_profile", "22k_80mel") or "22k_80mel")
+    if prof == "22k_80mel" and int(cfg.n_mels) == 80 and int(cfg.sample_rate) == 22050:
+        return (
+            wav_path.with_suffix(".mel.npy"),
+            wav_path.with_suffix(".f0.npy"),
+            wav_path.with_suffix(".en.npy"),
+        )
+    tag = f"{prof}"
+    return (
+        wav_path.with_suffix(f".mel_{tag}.npy"),
+        wav_path.with_suffix(f".f0_{tag}.npy"),
+        wav_path.with_suffix(f".en_{tag}.npy"),
+    )
+
+
 def precompute_features(dataset_root: Path, cfg: Optional[FrankensteinConfig] = None):
     """
-    Один раз считает и кладёт на локальный SSD Colab файлы `.mel.npy`, `.f0.npy`, `.en.npy`.
+    Один раз считает и кладёт на локальный SSD Colab файлы `.mel*.npy`, `.f0*.npy`, `.en*.npy`.
     Ускоряет обучение на слабом 2-ядерном CPU Google Colab в 4–6 раз!
     """
     cfg = cfg or FrankensteinConfig()
@@ -40,9 +65,7 @@ def precompute_features(dataset_root: Path, cfg: Optional[FrankensteinConfig] = 
                     continue
                 row = json.loads(line)
                 wav_path = dataset_root / row["wav"]
-                mel_path = wav_path.with_suffix(".mel.npy")
-                f0_path = wav_path.with_suffix(".f0.npy")
-                en_path = wav_path.with_suffix(".en.npy")
+                mel_path, f0_path, en_path = _feature_cache_paths(wav_path, cfg)
 
                 if mel_path.exists() and f0_path.exists() and en_path.exists():
                     skipped += 1
@@ -51,8 +74,9 @@ def precompute_features(dataset_root: Path, cfg: Optional[FrankensteinConfig] = 
                 audio, sr = sf.read(str(wav_path), dtype="float32")
                 if audio.ndim > 1:
                     audio = audio.mean(axis=1)
+                audio = _resample_if_needed(audio, int(sr), cfg.sample_rate)
                 wav_t = torch.from_numpy(audio).unsqueeze(0)
-                mel = mel_ext(wav_t).squeeze(0).numpy()  # [80, T]
+                mel = mel_ext(wav_t).squeeze(0).numpy()  # [n_mels, T]
                 f0, energy = extract_f0_semitones_and_energy(audio, cfg.sample_rate, cfg.hop_length, cfg.n_fft)
 
                 # Выравниваем число кадров по мелу на случай граничного округления
@@ -65,7 +89,7 @@ def precompute_features(dataset_root: Path, cfg: Optional[FrankensteinConfig] = 
                 np.save(str(en_path), energy.astype(np.float32))
                 done += 1
 
-    print(f"[precompute_features] Рассчитано новых: {done}, уже было в кэше: {skipped}")
+    print(f"[precompute_features:{cfg.audio_profile}] Рассчитано новых: {done}, уже было в кэше: {skipped}")
 
 
 class FrankensteinDataset(Dataset):
@@ -100,18 +124,20 @@ class FrankensteinDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict:
         r = self.rows[idx]
         wav_path = self.root / r["wav"]
-        mel_path = wav_path.with_suffix(".mel.npy")
-        f0_path = wav_path.with_suffix(".f0.npy")
-        en_path = wav_path.with_suffix(".en.npy")
+        mel_path, f0_path, en_path = _feature_cache_paths(wav_path, self.cfg)
 
+        mel = f0 = energy = None
         if mel_path.exists() and f0_path.exists() and en_path.exists():
-            mel = np.load(str(mel_path))
-            f0 = np.load(str(f0_path))
-            energy = np.load(str(en_path))
-        else:
-            audio, _ = sf.read(str(wav_path), dtype="float32")
+            mel_cand = np.load(str(mel_path))
+            if mel_cand.ndim == 2 and mel_cand.shape[0] == self.cfg.n_mels:
+                mel = mel_cand
+                f0 = np.load(str(f0_path))
+                energy = np.load(str(en_path))
+        if mel is None:
+            audio, sr = sf.read(str(wav_path), dtype="float32")
             if audio.ndim > 1:
                 audio = audio.mean(axis=1)
+            audio = _resample_if_needed(audio, int(sr), self.cfg.sample_rate)
             with torch.no_grad():
                 mel = self.mel_ext(torch.from_numpy(audio).unsqueeze(0)).squeeze(0).numpy()
             f0, energy = extract_f0_semitones_and_energy(audio, self.cfg.sample_rate, self.cfg.hop_length, self.cfg.n_fft)

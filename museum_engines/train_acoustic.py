@@ -18,8 +18,13 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from frankenstein_engine.config import FrankensteinConfig
-from frankenstein_engine.dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler
+from frankenstein_engine.config import AUDIO_PROFILES, FrankensteinConfig
+from frankenstein_engine.dataset import (
+    FrankensteinDataset,
+    _feature_cache_paths,
+    build_balanced_sampler,
+    collate_tts_batch,
+)
 from frankenstein_engine.train import save_preview_plot
 from frankenstein_engine.vocoder_bridge import mel_to_wav_griffin_lim
 from museum_engines.dc_tts import DCTTS
@@ -81,17 +86,26 @@ def main():
     ap.add_argument("--warmup-speaker-id", type=int, default=1)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=list(AUDIO_PROFILES.keys()),
+                    help="Аудио-профиль: 22k_80mel (стандарт), 24k_100mel, 44k_128mel")
     ap.add_argument("--base-ckpt", default="", help="Локальный путь, имя, URL или Drive ID базовой модели")
     ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх --base-ckpt")
     args = ap.parse_args()
 
-    cfg = FrankensteinConfig()
     data_root = Path(args.data_root)
     ckpt_dir = Path(args.ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda")
+
+    resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
+    preloaded_ck: Optional[Dict] = None
+    cfg = FrankensteinConfig(audio_profile=args.audio_profile)
+    if args.start_from != "fresh" and resume_p.exists():
+        preloaded_ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+        if isinstance(preloaded_ck.get("config"), dict):
+            cfg = FrankensteinConfig(**preloaded_ck["config"])
 
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
@@ -103,7 +117,7 @@ def main():
     for sid in active_speakers:
         vals = []
         for r in [x for x in train_ds.rows if int(x["speaker_id"]) == sid][:40]:
-            f0_p = data_root / Path(r["wav"]).with_suffix(".f0.npy")
+            _, f0_p, _ = _feature_cache_paths(data_root / r["wav"], cfg)
             if f0_p.is_file():
                 f0 = np.load(str(f0_p))
                 v = f0[f0 > 55.0]
@@ -133,9 +147,8 @@ def main():
     legacy_best_val: Optional[float] = None
     b_spks_prev: set[int] = set()
     b_f0_prev: dict[int, float] = {}
-    resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
-    if args.start_from != "fresh" and resume_p.exists():
-        ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+    if preloaded_ck is not None:
+        ck = preloaded_ck
         try:
             model.load_state_dict(ck["model"])
         except RuntimeError as exc:

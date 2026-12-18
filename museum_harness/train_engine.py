@@ -28,7 +28,7 @@ from museum_harness.coqui_museum_runner import (
     build_coqui_config,
     build_coqui_vocoder_config,
 )
-from frankenstein_engine.config import VOCAB_SYMBOLS
+from frankenstein_engine.config import AUDIO_PROFILES, VOCAB_SYMBOLS
 from museum_harness.standalone_runners import (
     export_classic_filelists,
     export_piper_metadata,
@@ -200,6 +200,13 @@ def _prepare_finetune_data_root(ds_root: Path, tag: str) -> Path:
     return ft_dir
 
 
+def _profiled_folder(base_folder: str, args) -> str:
+    prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
+    if prof and prof != "22k_80mel":
+        return f"{base_folder}_{prof}"
+    return base_folder
+
+
 def _resolve_engine_run_dir(drive_dir: Path, base_folder: str, args) -> tuple[Path, str]:
     custom_m = _sanitize_name(getattr(args, "model_name", ""), "")
     is_ft = bool(getattr(args, "finetune", False))
@@ -258,14 +265,17 @@ def _resolve_acoustic_sched(args, default_val: str = "plateau") -> str:
 
 
 def run_frankenstein(args):
+    audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
     custom_m = _sanitize_name(args.model_name, "")
-    m_name = custom_m or "frankenstein_base"
-    ckpt_dir = (Path(args.drive_dir) / "checkpoints" / custom_m) if custom_m else (Path(args.drive_dir) / "checkpoints")
+    sub_dir = custom_m or (audio_prof if audio_prof != "22k_80mel" else "")
+    m_name = custom_m or (f"frankenstein_{audio_prof}" if audio_prof != "22k_80mel" else "frankenstein_base")
+    ckpt_dir = (Path(args.drive_dir) / "checkpoints" / sub_dir) if sub_dir else (Path(args.drive_dir) / "checkpoints")
     sched_arg = _resolve_acoustic_sched(args, "auto")
     cmd = [
         sys.executable, "-m", "frankenstein_engine.train",
         "--data-root", args.data_root,
         "--ckpt-dir", str(ckpt_dir),
+        "--audio-profile", audio_prof,
         "--model-name", m_name,
         "--batch-size", str(args.batch_size),
         "--lr", str(args.lr),
@@ -338,11 +348,12 @@ def run_frankenstein_v2(args, finetune: bool = False):
     ds_root = _prepare_finetune_data_root(Path(args.data_root), "frankenstein_v2") if is_ft else Path(args.data_root)
     args_for_dir = argparse.Namespace(**vars(args))
     args_for_dir.finetune = is_ft
-    run_out, m_name = _resolve_engine_run_dir(drive_dir, "frankenstein_v2", args_for_dir)
+    v2_folder = _profiled_folder("frankenstein_v2", args)
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, v2_folder, args_for_dir)
     base_src = ""
     target_sid = 5
     if is_ft:
-        raw_base = _resolve_base_for_engine(drive_dir, "frankenstein_v2", args_for_dir, (".pt",))
+        raw_base = _resolve_base_for_engine(drive_dir, v2_folder, args_for_dir, (".pt",))
         base_src = _download_if_needed(raw_base, drive_dir, "base_frankenstein_v2.pt")
         raw_tsid = str(getattr(args, "target_speaker_id", "auto") or "auto").strip()
         if raw_tsid.isdigit():
@@ -413,12 +424,14 @@ def run_coqui(arch: str, args):
         _run([sys.executable, "-m", "pip", "install", "-q", "coqui-tts"])
 
     drive_dir = Path(args.drive_dir)
+    audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
     ds_root = _prepare_finetune_data_root(Path(args.data_root), f"coqui_{arch}") if args.finetune else Path(args.data_root)
-    arch_dir, m_name = _resolve_engine_run_dir(drive_dir, arch, args)
+    base_folder = _profiled_folder(arch, args)
+    arch_dir, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
     arch_dir.mkdir(parents=True, exist_ok=True)
-    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, arch, args, (".pth", ".pt")), drive_dir, f"base_coqui_{arch}.pth")
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, base_folder, args, (".pth", ".pt")), drive_dir, f"base_coqui_{arch}.pth")
 
-    cfg = build_coqui_config(arch, str(ds_root), str(arch_dir.parent))
+    cfg = build_coqui_config(arch, str(ds_root), str(arch_dir.parent), audio_profile=audio_prof)
     cfg["output_path"] = str(arch_dir)
     if arch == "overflow":
         cfg["mel_statistics_parameter_path"] = str(arch_dir / "mel_statistics.pt")
@@ -457,12 +470,14 @@ def run_coqui_vocoder(voc_key: str, args):
         _run([sys.executable, "-m", "pip", "install", "-q", "coqui-tts"])
 
     drive_dir = Path(args.drive_dir)
+    audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
     ds_root = _prepare_finetune_data_root(Path(args.data_root), f"coqui_voc_{voc_key}") if args.finetune else Path(args.data_root)
-    voc_dir, _ = _resolve_engine_run_dir(drive_dir, f"vocoder_{voc_key}", args)
+    base_folder = _profiled_folder(f"vocoder_{voc_key}", args)
+    voc_dir, _ = _resolve_engine_run_dir(drive_dir, base_folder, args)
     voc_dir.mkdir(parents=True, exist_ok=True)
-    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, f"vocoder_{voc_key}", args, (".pth", ".pt")), drive_dir, f"base_coqui_voc_{voc_key}.pth")
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, base_folder, args, (".pth", ".pt")), drive_dir, f"base_coqui_voc_{voc_key}.pth")
 
-    cfg = build_coqui_vocoder_config(voc_key, str(ds_root), str(voc_dir.parent))
+    cfg = build_coqui_vocoder_config(voc_key, str(ds_root), str(voc_dir.parent), audio_profile=audio_prof)
     cfg["output_path"] = str(voc_dir)
     cfg["batch_size"] = min(args.batch_size, 32)
     cfg["save_step"] = args.save_every
@@ -748,7 +763,8 @@ def run_legacy(repo_key: str, args):
 
 def run_museum_acoustic(arch: str, args):
     drive_dir = Path(args.drive_dir)
-    base_folder = f"museum_{arch}"
+    audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
+    base_folder = _profiled_folder(f"museum_{arch}", args)
     ds_root = _prepare_finetune_data_root(Path(args.data_root), base_folder) if args.finetune else Path(args.data_root)
     run_out, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
     base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
@@ -760,6 +776,7 @@ def run_museum_acoustic(arch: str, args):
             sys.executable, "-m", "museum_engines.vits_e2e",
             "--data-root", str(ds_root),
             "--ckpt-dir", str(run_out),
+            "--audio-profile", audio_prof,
             "--model-name", m_name,
             "--batch-size", str(min(args.batch_size, 16)),
             "--lr", str(args.lr),
@@ -790,6 +807,7 @@ def run_museum_acoustic(arch: str, args):
         "--arch", arch,
         "--data-root", str(ds_root),
         "--ckpt-dir", str(run_out),
+        "--audio-profile", audio_prof,
         "--model-name", m_name,
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(args.lr),
@@ -822,11 +840,13 @@ def run_museum_acoustic(arch: str, args):
 
 def run_vocoder_train(arch: str, args):
     drive_dir = Path(args.drive_dir)
-    base_folder = f"vocoder_{arch}"
+    audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
+    base_folder = _profiled_folder(f"vocoder_{arch}", args)
     ds_root = _prepare_finetune_data_root(Path(args.data_root), base_folder) if args.finetune else Path(args.data_root)
     run_out, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
     base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
-    onnx_name = f"{m_name}.onnx" if (m_name != base_folder) else f"{arch}_22k.onnx"
+    prof_suffix = "22k" if audio_prof == "22k_80mel" else audio_prof
+    onnx_name = f"{m_name}.onnx" if (m_name != base_folder) else f"{arch}_{prof_suffix}.onnx"
     onnx_out = drive_dir / "vocoders" / onnx_name
     raw_sched = str(getattr(args, "lr_scheduler", "auto") or "auto").strip().lower()
     voc_sched = raw_sched if raw_sched in ("exp", "cosine", "constant") else "exp"
@@ -836,6 +856,7 @@ def run_vocoder_train(arch: str, args):
         "--arch", arch,
         "--data-root", str(ds_root),
         "--out-dir", str(run_out),
+        "--audio-profile", audio_prof,
         "--onnx-out", str(onnx_out),
         "--model-name", m_name,
         "--start-from", args.start_from,
@@ -873,9 +894,10 @@ def run_modern_standalone(target: str, args):
 
     legacy_root = Path("/content/legacy_repos") if Path("/content").exists() else Path("legacy_museum_repos")
     repo_dir = _ensure_legacy_repo(target, legacy_root)
-    run_out, m_name = _resolve_engine_run_dir(drive_dir, target, args)
+    target_folder = _profiled_folder(target, args) if target == "matcha_tts" else target
+    run_out, m_name = _resolve_engine_run_dir(drive_dir, target_folder, args)
     run_out.mkdir(parents=True, exist_ok=True)
-    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, target, args, (".ckpt", ".pt")), drive_dir, f"base_{target}.ckpt")
+    base_src = _download_if_needed(_resolve_base_for_engine(drive_dir, target_folder, args, (".ckpt", ".pt")), drive_dir, f"base_{target}.ckpt")
     _ensure_espeak_ng()
 
     if target == "piper":
@@ -942,8 +964,11 @@ def run_modern_standalone(target: str, args):
         matcha_fls = [cfg_out / "train_multispeaker_ipa.txt", cfg_out / "val_multispeaker_ipa.txt"]
         n_matcha_vocab = _patch_repo_symbols(repo_dir / "matcha" / "text" / "symbols.py", matcha_fls)
 
+        audio_prof = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
+        prof_d = AUDIO_PROFILES.get(audio_prof, AUDIO_PROFILES["22k_80mel"])
+        mel_glob = "*.mel.npy" if audio_prof == "22k_80mel" else f"*.mel_{audio_prof}.npy"
         import numpy as np
-        mel_files = list((ds_root / "wavs").glob("*.mel.npy"))[:200]
+        mel_files = list((ds_root / "wavs").glob(mel_glob))[:200]
         if mel_files:
             vals = [np.load(str(p)) for p in mel_files]
             mel_mean = float(np.mean([v.mean() for v in vals]))
@@ -965,13 +990,13 @@ def run_modern_standalone(target: str, args):
             "add_blank": True,
             "load_durations": False,
             "n_spks": 64,
-            "n_fft": 1024,
-            "n_feats": 80,
-            "sample_rate": 22050,
-            "hop_length": 256,
-            "win_length": 1024,
-            "f_min": 0.0,
-            "f_max": 11025.0,
+            "n_fft": int(prof_d["n_fft"]),
+            "n_feats": int(prof_d["n_mels"]),
+            "sample_rate": int(prof_d["sample_rate"]),
+            "hop_length": int(prof_d["hop_length"]),
+            "win_length": int(prof_d["win_length"]),
+            "f_min": float(prof_d["fmin"]),
+            "f_max": float(prof_d["fmax"]),
             "data_statistics": {"mel_mean": round(mel_mean, 4), "mel_std": round(mel_std, 4)},
             "seed": 1234,
         }

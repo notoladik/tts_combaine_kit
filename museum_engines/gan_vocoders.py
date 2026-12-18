@@ -37,11 +37,25 @@ class ResBlock1(nn.Module):
         return x
 
 
+def _upsample_spec_for_hop(hop_length: int):
+    """Возвращает (upsample_rates, upsample_kernel_sizes) под hop=256 (22k/24k) или hop=512 (44.1k)."""
+    if int(hop_length) == 512:
+        return (8, 8, 4, 2), (16, 16, 8, 4)
+    if int(hop_length) == 256:
+        return (8, 8, 2, 2), (16, 16, 4, 4)
+    raise ValueError(f"Неподдерживаемый hop_length={hop_length} (поддерживаются 256 и 512)")
+
+
 class HiFiGANGenerator(nn.Module):
     def __init__(self, n_mels: int = 80, upsample_initial_channel: int = 512,
-                 upsample_rates=(8, 8, 2, 2), upsample_kernel_sizes=(16, 16, 4, 4),
-                 resblock_kernel_sizes=(3, 7, 11), resblock_dilation_sizes=((1, 3, 5), (1, 3, 5), (1, 3, 5))):
+                 upsample_rates=None, upsample_kernel_sizes=None,
+                 resblock_kernel_sizes=(3, 7, 11), resblock_dilation_sizes=((1, 3, 5), (1, 3, 5), (1, 3, 5)),
+                 hop_length: int = 256):
         super().__init__()
+        if upsample_rates is None or upsample_kernel_sizes is None:
+            def_r, def_k = _upsample_spec_for_hop(hop_length)
+            upsample_rates = upsample_rates or def_r
+            upsample_kernel_sizes = upsample_kernel_sizes or def_k
         self.num_kernels = len(resblock_kernel_sizes)
         self.conv_pre = weight_norm(nn.Conv1d(n_mels, upsample_initial_channel, 7, 1, padding=3))
         self.ups = nn.ModuleList()
@@ -73,8 +87,10 @@ class HiFiGANGenerator(nn.Module):
 class MelGANGenerator(nn.Module):
     """Лёгкий MelGAN (Kumar et al., 2019) с 3-слойными дилатированными остаточными блоками."""
 
-    def __init__(self, n_mels: int = 80, ngf: int = 32, ratios=(8, 8, 2, 2)):
+    def __init__(self, n_mels: int = 80, ngf: int = 32, ratios=None, hop_length: int = 256):
         super().__init__()
+        if ratios is None:
+            ratios = _upsample_spec_for_hop(hop_length)[0]
         mult = 1 << len(ratios)  # 16
         ch = ngf * mult
         layers = [weight_norm(nn.Conv1d(n_mels, ch, 7, 1, padding=3))]
@@ -145,12 +161,14 @@ class ParallelWaveGANGenerator(nn.Module):
 class iSTFTNetGenerator(nn.Module):
     """
     iSTFTNet (Kaneko et al., 2022): гибрид HiFi-GAN (первые 2 апсэмпла x8*8=64)
-    и прямого ONNX-безопасного iSTFT (hop=4, n_fft=16) на выходе -> 256x суммарно.
+    и прямого ONNX-безопасного iSTFT (hop=4/n_fft=16 -> 256x, или hop=8/n_fft=32 -> 512x).
     """
 
-    def __init__(self, n_mels: int = 80, upsample_initial_channel: int = 256):
+    def __init__(self, n_mels: int = 80, upsample_initial_channel: int = 256, hop_length: int = 256):
         super().__init__()
         from .vocos_22k import OnnxSafeISTFTHead
+        istft_hop = 8 if int(hop_length) == 512 else 4
+        istft_fft = istft_hop * 4
         self.conv_pre = weight_norm(nn.Conv1d(n_mels, upsample_initial_channel, 7, 1, padding=3))
         self.ups = nn.ModuleList([
             weight_norm(nn.ConvTranspose1d(upsample_initial_channel, upsample_initial_channel // 2, 16, 8, padding=4)),
@@ -162,7 +180,7 @@ class iSTFTNetGenerator(nn.Module):
             ResBlock1(upsample_initial_channel // 4, 3, (1, 3, 5)),
             ResBlock1(upsample_initial_channel // 4, 7, (1, 3, 5)),
         ])
-        self.istft_head = OnnxSafeISTFTHead(upsample_initial_channel // 4, n_fft=16, hop_length=4)
+        self.istft_head = OnnxSafeISTFTHead(upsample_initial_channel // 4, n_fft=istft_fft, hop_length=istft_hop)
 
     def forward(self, log_mel: torch.Tensor) -> torch.Tensor:
         x = self.conv_pre(log_mel)
@@ -235,14 +253,15 @@ class NSFHiFiGANGenerator(nn.Module):
             nn.Conv1d(64, 2, 1),  # [f0_norm, uv_logit]
         )
         self.harmonic_mix = nn.Linear(n_harmonics + 1, 1)
+        mid_stride = 8 if int(hop) == 512 else 4
         self.source_down = nn.Sequential(
             nn.Conv1d(1, 32, kernel_size=15, stride=4, padding=7),
             nn.LeakyReLU(0.1),
-            nn.Conv1d(32, 64, kernel_size=15, stride=4, padding=7),
+            nn.Conv1d(32, 64, kernel_size=15, stride=mid_stride, padding=7),
             nn.LeakyReLU(0.1),
             nn.Conv1d(64, upsample_initial_channel, kernel_size=17, stride=16, padding=8),
         )
-        self.hifigan = HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=upsample_initial_channel)
+        self.hifigan = HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=upsample_initial_channel, hop_length=hop)
 
     def _build_source(self, log_mel: torch.Tensor) -> torch.Tensor:
         # log_mel: [B, 80, T]
@@ -280,23 +299,29 @@ class NSFHiFiGANGenerator(nn.Module):
         return torch.tanh(x)
 
 
-def build_vocoder_generator(arch: str, n_mels: int = 80) -> nn.Module:
+def build_vocoder_generator(
+    arch: str,
+    n_mels: int = 80,
+    sr: int = 22050,
+    n_fft: int = 1024,
+    hop_length: int = 256,
+) -> nn.Module:
     from .vocos_22k import Vocos22k
     arch = arch.lower()
     if arch == "vocos":
-        return Vocos22k(n_mels=n_mels)
+        return Vocos22k(n_mels=n_mels, n_fft=n_fft, hop_length=hop_length)
     if arch == "hifigan_v1":
-        return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=512)
+        return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=512, hop_length=hop_length)
     if arch == "hifigan_v2":
-        return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=128)
+        return HiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=128, hop_length=hop_length)
     if arch == "nsf_hifigan":
-        return NSFHiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=256)
+        return NSFHiFiGANGenerator(n_mels=n_mels, upsample_initial_channel=256, sr=sr, hop=hop_length)
     if arch == "melgan":
-        return MelGANGenerator(n_mels=n_mels)
+        return MelGANGenerator(n_mels=n_mels, hop_length=hop_length)
     if arch in ("pwg", "parallel_wavegan"):
-        return ParallelWaveGANGenerator(n_mels=n_mels)
+        return ParallelWaveGANGenerator(n_mels=n_mels, hop_length=hop_length)
     if arch == "istftnet":
-        return iSTFTNetGenerator(n_mels=n_mels)
+        return iSTFTNetGenerator(n_mels=n_mels, hop_length=hop_length)
     if arch == "waveglow":
-        return WaveGlowLiteGenerator(n_mels=n_mels)
+        return WaveGlowLiteGenerator(n_mels=n_mels, hop_length=hop_length)
     raise ValueError(f"Неизвестный вокодер: {arch}. Доступно: vocos, hifigan_v1, hifigan_v2, nsf_hifigan, melgan, pwg, istftnet, waveglow")

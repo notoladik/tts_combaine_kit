@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from frankenstein_engine.config import FrankensteinConfig
+from frankenstein_engine.config import AUDIO_PROFILES, FrankensteinConfig, infer_audio_profile
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
 from museum_harness.spec_plots import save_vocoder_mel_preview
 from museum_harness.train_utils import (
@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--arch", default="vocos", choices=["vocos", "hifigan_v1", "hifigan_v2", "nsf_hifigan", "melgan", "pwg", "istftnet", "waveglow"])
     ap.add_argument("--data-root", required=True)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=list(AUDIO_PROFILES.keys()),
+                    help="Аудио-профиль: 22k_80mel (стандарт), 24k_100mel (hop=256), 44k_128mel (hop=512)")
     ap.add_argument("--onnx-out", default="", help="Куда экспортировать итоговый .onnx (по умолчанию <out-dir>/<arch>.onnx)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--segment-frames", type=int, default=32)
@@ -83,23 +85,46 @@ def main():
     ap.add_argument("--finetune", action="store_true")
     args = ap.parse_args()
 
-    cfg = FrankensteinConfig()
+    cfg = FrankensteinConfig(audio_profile=args.audio_profile)
     data_root = Path(args.data_root)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     m_name = args.model_name.strip() or out_dir.name
-    onnx_out = Path(args.onnx_out) if args.onnx_out else (out_dir / f"{args.arch}_22k.onnx")
     drive_guess = out_dir.parents[1] if out_dir.parent.name == "museum_runs" else out_dir.parent
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    latest_p = out_dir / "latest.pt"
+    resume_p = (out_dir / "best_val.pt") if args.start_from == "best_val" else latest_p
+    preloaded_resume_ck: Optional[Dict] = None
+    if args.start_from != "fresh" and resume_p.exists():
+        preloaded_resume_ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+        ck_prof = preloaded_resume_ck.get("audio_profile")
+        if not ck_prof and ("sample_rate" in preloaded_resume_ck or "n_mels" in preloaded_resume_ck):
+            ck_prof = infer_audio_profile(
+                int(preloaded_resume_ck.get("sample_rate", 22050)),
+                int(preloaded_resume_ck.get("n_mels", 80)),
+            )
+        if ck_prof in AUDIO_PROFILES and ck_prof != cfg.audio_profile:
+            print(f"[Вокодер {args.arch}] Автовосстановлен профиль из чекпоинта: {ck_prof}")
+            cfg = FrankensteinConfig(audio_profile=ck_prof)
+
+    prof_suffix = "22k" if cfg.audio_profile == "22k_80mel" else cfg.audio_profile
+    onnx_out = Path(args.onnx_out) if args.onnx_out else (out_dir / f"{args.arch}_{prof_suffix}.onnx")
+
     train_ds = WavMelSegmentDataset(data_root / "train_manifest.jsonl", data_root, cfg, segment_frames=args.segment_frames, train=True)
     val_ds = WavMelSegmentDataset(data_root / "val_manifest.jsonl", data_root, cfg, segment_frames=args.segment_frames, train=False)
 
     eff_lr = min(args.lr, 1e-4) if args.finetune else args.lr
-    gen = build_vocoder_generator(args.arch, cfg.n_mels).to(device)
+    gen = build_vocoder_generator(
+        args.arch,
+        n_mels=cfg.n_mels,
+        sr=cfg.sample_rate,
+        n_fft=cfg.n_fft,
+        hop_length=cfg.hop_length,
+    ).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     msd = MultiScaleDiscriminator().to(device)
-    stft_loss_fn = MultiResolutionSTFTLoss().to(device)
+    stft_loss_fn = MultiResolutionSTFTLoss(sample_rate=cfg.sample_rate).to(device)
     mel_ext = CanonicalMelExtractor(cfg).to(device)
 
     opt_g = torch.optim.AdamW(gen.parameters(), lr=eff_lr, betas=(0.8, 0.99))
@@ -116,10 +141,8 @@ def main():
     best_val = float("inf")
     resume_ema_state: Optional[Dict] = None
     resume_sched_state: Optional[Dict] = None
-    latest_p = out_dir / "latest.pt"
-    resume_p = (out_dir / "best_val.pt") if args.start_from == "best_val" else latest_p
-    if args.start_from != "fresh" and resume_p.exists():
-        ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+    if preloaded_resume_ck is not None:
+        ck = preloaded_resume_ck
         gen.load_state_dict(ck["gen"])
         if "mpd" in ck:
             mpd.load_state_dict(ck["mpd"])
@@ -176,7 +199,8 @@ def main():
         ema.load_state_dict(resume_ema_state, model=gen)
 
     print(
-        f"[Вокодер {args.arch} START] samples={len(train_ds)} ({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
+        f"[Вокодер {args.arch} START | {cfg.audio_profile} {cfg.sample_rate}Hz/{cfg.n_mels}mel/hop={cfg.hop_length}] "
+        f"samples={len(train_ds)} ({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
         f"lr={eff_lr:.2e} ({lr_sched.mode}, gamma={args.lr_gamma}) | ema={args.ema_decay if ema else 0.0} | "
         f"val=mel_l1+stft (без GAN early stopping)"
     )
@@ -190,6 +214,11 @@ def main():
             "arch": args.arch,
             "engine": f"vocoder:{args.arch}",
             "model_name": m_name,
+            "audio_profile": cfg.audio_profile,
+            "sample_rate": cfg.sample_rate,
+            "n_mels": cfg.n_mels,
+            "n_fft": cfg.n_fft,
+            "hop_length": cfg.hop_length,
             "best_val": best_val,
             "best_val_metric": "val/mel_l1",
             "gen": gen.state_dict(),

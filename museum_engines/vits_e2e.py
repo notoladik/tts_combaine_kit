@@ -25,8 +25,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from frankenstein_engine.config import FrankensteinConfig, PAD_ID
-from frankenstein_engine.dataset import FrankensteinDataset, build_balanced_sampler
+from frankenstein_engine.config import AUDIO_PROFILES, FrankensteinConfig, PAD_ID
+from frankenstein_engine.dataset import (
+    FrankensteinDataset,
+    _feature_cache_paths,
+    _resample_if_needed,
+    build_balanced_sampler,
+)
 from frankenstein_engine.mas_aligner import maximum_path, generate_path, sequence_mask
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
 from frankenstein_engine.modules import PhonemeEncoder, ResidualNormalizingFlow
@@ -81,10 +86,10 @@ class PosteriorEncoder(nn.Module):
 
 
 class MuseumVITS(nn.Module):
-    def __init__(self, cfg: FrankensteinConfig, latent_dim: int = 80):
+    def __init__(self, cfg: FrankensteinConfig, latent_dim: Optional[int] = None):
         super().__init__()
         self.cfg = cfg
-        self.latent_dim = latent_dim
+        self.latent_dim = int(latent_dim or cfg.n_mels)
         self.hop_length = cfg.hop_length
 
         n_spk = getattr(cfg, "num_speakers", getattr(cfg, "n_speakers", 64))
@@ -92,18 +97,22 @@ class MuseumVITS(nn.Module):
         n_bw = getattr(cfg, "num_bandwidths", getattr(cfg, "n_bandwidths", 2))
 
         self.text_encoder = PhonemeEncoder(cfg)
-        self.proj_prior = nn.Conv1d(cfg.d_model, latent_dim * 2, 1)
+        self.proj_prior = nn.Conv1d(cfg.d_model, self.latent_dim * 2, 1)
 
         self.speaker_emb = nn.Embedding(n_spk, spk_dim)
         self.bw_emb = nn.Embedding(n_bw, spk_dim)
 
         self.dur_pred = GlowDurationPredictor(cfg.d_model, spk_dim, hidden=256, dropout=getattr(cfg, "dropout", 0.1))
-        self.posterior = PosteriorEncoder(cfg.n_mels, latent_dim, hidden=192, cond_dim=spk_dim, n_layers=6)
+        self.posterior = PosteriorEncoder(cfg.n_mels, self.latent_dim, hidden=192, cond_dim=spk_dim, n_layers=6)
         self.flow = ResidualNormalizingFlow(cfg)
 
-        # Компактный встроенный HiFi-GAN декодер (v2-профиль: быстро учится на T4 и быстро звучит на CPU)
-        self.dec_cond = nn.Linear(spk_dim, latent_dim)
-        self.decoder = HiFiGANGenerator(n_mels=latent_dim, upsample_initial_channel=256)
+        # Компактный встроенный HiFi-GAN декодер (256x для 22k/24k, 512x для 44.1k)
+        self.dec_cond = nn.Linear(spk_dim, self.latent_dim)
+        self.decoder = HiFiGANGenerator(
+            n_mels=self.latent_dim,
+            upsample_initial_channel=256,
+            hop_length=cfg.hop_length,
+        )
 
     def _cond(self, speaker_id: torch.Tensor, bw_id: torch.Tensor) -> torch.Tensor:
         return self.speaker_emb(speaker_id) + self.bw_emb(bw_id)
@@ -248,9 +257,10 @@ class VITSE2EDataset(FrankensteinDataset):
         item["mel"] = torch.as_tensor(item["mel"], dtype=torch.float32)
         r = self.rows[idx]
         wav_path = self.root / r["wav"]
-        audio, _ = sf.read(str(wav_path), dtype="float32")
+        audio, sr = sf.read(str(wav_path), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
+        audio = _resample_if_needed(audio, int(sr), self.cfg.sample_rate)
         item["wav"] = torch.from_numpy(audio)
         return item
 
@@ -319,15 +329,24 @@ def main():
     ap.add_argument("--max-epochs", type=float, default=0.0, help="Целевое число эпох (>0 переопределяет --max-steps)")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=list(AUDIO_PROFILES.keys()),
+                    help="Аудио-профиль: 22k_80mel (стандарт), 24k_100mel (hop=256), 44k_128mel (hop=512)")
     ap.add_argument("--base-ckpt", default="", help="Локальный путь, имя, URL или Drive ID базовой модели")
     ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх --base-ckpt")
     args = ap.parse_args()
 
-    cfg = FrankensteinConfig()
     data_root = Path(args.data_root)
     ckpt_dir = Path(args.ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
+    preloaded_ck: Optional[Dict] = None
+    cfg = FrankensteinConfig(audio_profile=args.audio_profile)
+    if args.start_from != "fresh" and resume_p.exists():
+        preloaded_ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+        if isinstance(preloaded_ck.get("config"), dict):
+            cfg = FrankensteinConfig(**preloaded_ck["config"])
 
     train_ds = VITSE2EDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = VITSE2EDataset(data_root / "val_manifest.jsonl", data_root, cfg)
@@ -339,7 +358,7 @@ def main():
     for sid in active_speakers:
         vals = []
         for r in [x for x in train_ds.rows if int(x["speaker_id"]) == sid][:40]:
-            f0_p = data_root / Path(r["wav"]).with_suffix(".f0.npy")
+            _, f0_p, _ = _feature_cache_paths(data_root / r["wav"], cfg)
             if f0_p.is_file():
                 f0 = np.load(str(f0_p))
                 v = f0[f0 > 55.0]
@@ -352,7 +371,7 @@ def main():
     model = MuseumVITS(cfg).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     msd = MultiScaleDiscriminator().to(device)
-    stft_loss_fn = MultiResolutionSTFTLoss().to(device)
+    stft_loss_fn = MultiResolutionSTFTLoss(sample_rate=cfg.sample_rate).to(device)
     mel_ext = CanonicalMelExtractor(cfg).to(device)
 
     opt_g = torch.optim.AdamW(model.parameters(), lr=eff_lr, betas=(0.8, 0.99))
@@ -372,9 +391,8 @@ def main():
     legacy_best_val: Optional[float] = None
     b_spks_prev: set[int] = set()
     b_f0_prev: dict[int, float] = {}
-    resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
-    if args.start_from != "fresh" and resume_p.exists():
-        ck = torch.load(str(resume_p), map_location=device, weights_only=False)
+    if preloaded_ck is not None:
+        ck = preloaded_ck
         model.load_state_dict(ck["model"])
         if "mpd" in ck:
             mpd.load_state_dict(ck["mpd"])

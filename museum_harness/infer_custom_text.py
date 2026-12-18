@@ -767,12 +767,19 @@ def build_smart_vocoder_bridge(
     )
     trained = discover_trained_vocoders(drive_dir) if (need_scan and drive_dir and Path(drive_dir).exists()) else []
     target_n_mels = int(getattr(cfg, "n_mels", 80) or 80)
-    if trained and target_n_mels != 80 and not v_src:
-        want_tags = ("44k", "128mel") if target_n_mels >= 120 else ("24k", "100mel")
-        trained = [
-            tv for tv in trained
-            if any(tag in f"{tv.get('label', '')} {tv.get('path', '')}".lower() for tag in want_tags)
-        ]
+    if trained and not v_src:
+        if target_n_mels != 80:
+            want_tags = ("44k", "128mel") if target_n_mels >= 120 else ("24k", "100mel")
+            trained = [
+                tv for tv in trained
+                if any(tag in f"{tv.get('label', '')} {tv.get('path', '')}".lower() for tag in want_tags)
+            ]
+        else:
+            other_tags = ("24k", "100mel", "44k", "128mel")
+            trained = [
+                tv for tv in trained
+                if not any(tag in f"{tv.get('label', '')} {tv.get('path', '')}".lower() for tag in other_tags)
+            ]
 
     eff_mode = vocoder_mode
     v_onnx: Optional[str] = None
@@ -1169,11 +1176,15 @@ def synth_single_universal(
     phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
 
     is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig", "legacy:vits2", "museum:vits")
-    is_v2_eng = eng in ("frankenstein_v2", "frankenstein_v2_finetune")
     mel_cfg: Any = cfg
-    voc = None if (is_e2e or is_v2_eng) else build_smart_vocoder_bridge(
-        drive_dir, cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
-    )
+    voc: Optional[ModularVocoderBridge] = None
+
+    def _get_voc(target_cfg: Any) -> ModularVocoderBridge:
+        nonlocal voc
+        voc = build_smart_vocoder_bridge(
+            drive_dir, target_cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
+        )
+        return voc
 
     pred_mel: Optional[np.ndarray] = None
     attn: Optional[np.ndarray] = None
@@ -1231,7 +1242,8 @@ def synth_single_universal(
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy()
         retro_bin = tts.retro_cutoff_bin
-        wav = voc.decode(pred_mel)
+        mel_cfg = m_cfg
+        wav = _get_voc(m_cfg).decode(pred_mel)
         sr = m_cfg.sample_rate
 
     elif eng in ("frankenstein_v2", "frankenstein_v2_finetune"):
@@ -1239,9 +1251,7 @@ def synth_single_universal(
 
         tts_v2, m_cfg, active_spks, ft_s = load_cached_v2_model(ckpt_file, dev)
         mel_cfg = m_cfg
-        voc = build_smart_vocoder_bridge(
-            drive_dir, m_cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
-        )
+        _get_voc(m_cfg)
         if speaker_id is None:
             used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
 
@@ -1334,8 +1344,10 @@ def synth_single_universal(
             "scales": np.asarray([float(length_scale), 1.0, float(pitch_shift_semitones), float(noise_scale)], dtype=np.float32),
         }
         pred_mel = sess.run(["log_mel"], inputs)[0][0]
-        wav = voc.decode(pred_mel)
-        sr = cfg.sample_rate
+        prof_ox = "44k_128mel" if pred_mel.shape[0] >= 120 else ("24k_100mel" if pred_mel.shape[0] >= 96 else "22k_80mel")
+        mel_cfg = FrankensteinConfig(audio_profile=prof_ox) if prof_ox != "22k_80mel" else cfg
+        wav = _get_voc(mel_cfg).decode(pred_mel)
+        sr = mel_cfg.sample_rate
 
     elif eng.startswith("museum:"):
         arch = eng.split(":", 1)[1]
@@ -1358,6 +1370,7 @@ def synth_single_universal(
             _put_cache(_RUNTIME_MODEL_CACHE, ckey, (model, m_cfg, active_spks), max_items=3)
         if speaker_id is None:
             used_sid = active_spks[0] if active_spks else 0
+        mel_cfg = m_cfg
         if arch == "vits":
             with torch.no_grad():
                 out = model.infer(
@@ -1381,7 +1394,7 @@ def synth_single_universal(
             pred_mel = out["mel"][0].cpu().numpy()
             attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
             retro_bin = getattr(model, "retro_cutoff_bin", None)
-            wav = voc.decode(pred_mel)
+            wav = _get_voc(m_cfg).decode(pred_mel)
             sr = m_cfg.sample_rate
 
     elif eng == "piper":
@@ -1405,8 +1418,10 @@ def synth_single_universal(
             out = m.synthesise(seq, seq_len, n_timesteps=10, spks=torch.tensor([used_sid], device=dev), length_scale=length_scale)
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy() if "attn" in out and out["attn"] is not None else None
-        wav = voc.decode(pred_mel)
-        sr = 22050
+        prof_m = "44k_128mel" if pred_mel.shape[0] >= 120 else ("24k_100mel" if pred_mel.shape[0] >= 96 else "22k_80mel")
+        mel_cfg = FrankensteinConfig(audio_profile=prof_m) if prof_m != "22k_80mel" else cfg
+        wav = _get_voc(mel_cfg).decode(pred_mel)
+        sr = mel_cfg.sample_rate
 
     elif eng.startswith("coqui:"):
         from TTS.utils.synthesizer import Synthesizer
@@ -1417,9 +1432,10 @@ def synth_single_universal(
         spk_arg = avail[min(used_sid, len(avail) - 1)] if avail else None
         wav = np.asarray(syn.tts(phon_str, speaker_name=spk_arg), dtype=np.float32)
         sr = int(syn.output_sample_rate)
+        mel_cfg = _mel_cfg_for_sr(sr, cfg)
 
     elif eng.startswith("legacy:"):
-        wav, sr, pred_mel, attn = _synth_legacy_checkpoint(eng, ckpt_file, pids, used_sid, voc, device=dev)
+        wav, sr, pred_mel, attn = _synth_legacy_checkpoint(eng, ckpt_file, pids, used_sid, _get_voc(cfg), device=dev)
 
     else:
         raise ValueError(f"Неизвестный тип движка: {eng} ({ckpt_file})")
@@ -1672,7 +1688,7 @@ def synth_piper_matcha_legacy(
                         out = m.synthesise(seq, seq_len, n_timesteps=10, spks=torch.tensor([single_speaker_id], device=dev))
                     wav = vocoder_bridge.decode(out["mel"][0].cpu().numpy())
                     out_wav = out_dir / f"{run_dir.name}.wav"
-                    sf.write(str(out_wav), wav, 22050, subtype="PCM_16")
+                    sf.write(str(out_wav), wav, vocoder_bridge.cfg.sample_rate, subtype="PCM_16")
                     results.append((run_dir.name, out_wav))
                 except Exception as exc:
                     print(f"[Matcha skip {run_dir.name}] {exc}")
@@ -1774,11 +1790,14 @@ def compare_vocoders_on_mel(
 
     for vp in vocoder_onnx_list:
         if vp.exists() and str(vp.resolve()) not in seen_onnx:
-            bridge = ModularVocoderBridge(str(vp), cfg)
-            wav = bridge.decode(mel_2d)
-            out_wav = out_dir / f"vocoder_onnx__{vp.stem}.wav"
-            sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
-            results.append((f"vocoder_onnx__{vp.stem}", out_wav))
+            try:
+                bridge = ModularVocoderBridge(str(vp), cfg)
+                wav = bridge.decode(mel_2d)
+                out_wav = out_dir / f"vocoder_onnx__{vp.stem}.wav"
+                sf.write(str(out_wav), wav, cfg.sample_rate, subtype="PCM_16")
+                results.append((f"vocoder_onnx__{vp.stem}", out_wav))
+            except Exception as exc:
+                print(f"[ONNX vocoder skip {vp.name}] {exc}")
 
     if include_builtin:
         for mode, label in [("bigvgan_pt", "bigvgan_v2"), ("vocos_pt", "vocos_istft"), ("waveglow_pt", "waveglow_flow"), ("world", "world_retro")]:

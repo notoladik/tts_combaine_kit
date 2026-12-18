@@ -26,8 +26,14 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from .config import FrankensteinConfig
-from .dataset import FrankensteinDataset, collate_tts_batch, build_balanced_sampler, precompute_features
+from .config import AUDIO_PROFILES, FrankensteinConfig
+from .dataset import (
+    FrankensteinDataset,
+    _feature_cache_paths,
+    build_balanced_sampler,
+    collate_tts_batch,
+    precompute_features,
+)
 from .model import FrankensteinTTS
 from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
 from museum_harness.model_registry import register_active_run
@@ -189,18 +195,31 @@ def main():
                     help="На каком шаге включать Residual Flow поверх устоявшегося PostNet")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--audio-profile", default="22k_80mel", choices=list(AUDIO_PROFILES.keys()),
+                    help="Аудио-профиль: 22k_80mel (стандарт), 24k_100mel, 44k_128mel")
     ap.add_argument("--precompute", action="store_true", help="Предрассчитать .mel.npy и .f0.npy перед стартом")
     args = ap.parse_args()
 
     data_root = Path(args.data_root)
     ckpt_dir = Path(args.ckpt_dir)
-    cfg = FrankensteinConfig()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = (device.type == "cuda")
+
+    resume_path = None
+    if args.start_from == "best_val" and (ckpt_dir / "best_val.pt").exists():
+        resume_path = ckpt_dir / "best_val.pt"
+    elif args.start_from == "latest" and (ckpt_dir / "latest.pt").exists():
+        resume_path = ckpt_dir / "latest.pt"
+
+    preloaded_ckpt = None
+    cfg = FrankensteinConfig(audio_profile=args.audio_profile)
+    if resume_path is not None:
+        preloaded_ckpt = torch.load(str(resume_path), map_location=device, weights_only=False)
+        if isinstance(preloaded_ckpt.get("config"), dict):
+            cfg = FrankensteinConfig(**preloaded_ckpt["config"])
 
     if args.precompute:
         precompute_features(data_root, cfg)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = (device.type == "cuda")
 
     train_ds = FrankensteinDataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_ds = FrankensteinDataset(data_root / "val_manifest.jsonl", data_root, cfg)
@@ -209,7 +228,7 @@ def main():
     for sid in active_speakers:
         s_vals = []
         for r in [row for row in train_ds.rows if int(row["speaker_id"]) == sid][:35]:
-            f0_p = data_root / Path(r["wav"]).with_suffix(".f0.npy")
+            _, f0_p, _ = _feature_cache_paths(data_root / r["wav"], cfg)
             if f0_p.is_file():
                 arr = np.load(str(f0_p))
                 voiced = arr[arr > 55.0]
@@ -236,14 +255,8 @@ def main():
     resume_ema_state: Optional[Dict] = None
     legacy_best_val: Optional[float] = None
 
-    resume_path = None
-    if args.start_from == "best_val" and (ckpt_dir / "best_val.pt").exists():
-        resume_path = ckpt_dir / "best_val.pt"
-    elif args.start_from == "latest" and (ckpt_dir / "latest.pt").exists():
-        resume_path = ckpt_dir / "latest.pt"
-
-    if resume_path is not None:
-        ckpt = torch.load(str(resume_path), map_location=device, weights_only=False)
+    if preloaded_ckpt is not None:
+        ckpt = preloaded_ckpt
         model.load_state_dict(ckpt["model"], strict=True)
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])

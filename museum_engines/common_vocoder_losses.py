@@ -18,6 +18,7 @@ from torch.nn.utils.parametrizations import weight_norm, spectral_norm
 from torch.utils.data import Dataset
 
 from frankenstein_engine.config import FrankensteinConfig
+from frankenstein_engine.dataset import _resample_if_needed
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
 
 
@@ -46,6 +47,7 @@ class WavMelSegmentDataset(Dataset):
         wav_np, sr = sf.read(str(self.data_root / row["wav"]), dtype="float32")
         if wav_np.ndim > 1:
             wav_np = wav_np.mean(axis=1)
+        wav_np = _resample_if_needed(wav_np, int(sr), self.cfg.sample_rate)
         if len(wav_np) < self.segment_samples:
             wav_np = np.pad(wav_np, (0, self.segment_samples - len(wav_np)))
 
@@ -72,8 +74,13 @@ class WavMelSegmentDataset(Dataset):
 class MultiResolutionSTFTLoss(nn.Module):
     """Multi-Resolution STFT Loss (спектральная сходимость + лог-магнитуда для PWG / Vocos / GAN)."""
 
-    def __init__(self, fft_sizes=(512, 1024, 2048), hop_sizes=(120, 240, 480), win_lengths=(512, 1024, 2048)):
+    def __init__(self, fft_sizes=(512, 1024, 2048), hop_sizes=(120, 240, 480), win_lengths=(512, 1024, 2048),
+                 sample_rate: int = 22050):
         super().__init__()
+        if int(sample_rate) >= 40000 and 4096 not in fft_sizes:
+            fft_sizes = tuple(fft_sizes) + (4096,)
+            hop_sizes = tuple(hop_sizes) + (960,)
+            win_lengths = tuple(win_lengths) + (4096,)
         self.configs = list(zip(fft_sizes, hop_sizes, win_lengths))
 
     def forward(self, pred_wav: torch.Tensor, target_wav: torch.Tensor) -> torch.Tensor:

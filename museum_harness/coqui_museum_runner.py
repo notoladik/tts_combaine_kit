@@ -10,7 +10,7 @@ import argparse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from frankenstein_engine.config import VOCAB_SYMBOLS
+from frankenstein_engine.config import AUDIO_PROFILES, VOCAB_SYMBOLS
 
 CANONICAL_AUDIO_CFG = {
     "fft_size": 1024,
@@ -32,6 +32,22 @@ CANONICAL_AUDIO_CFG = {
     "spec_gain": 1.0,
     "signal_norm": False,
 }
+
+
+def make_coqui_audio_cfg(audio_profile: str = "22k_80mel") -> dict:
+    cfg = dict(CANONICAL_AUDIO_CFG)
+    prof = AUDIO_PROFILES.get(audio_profile or "22k_80mel")
+    if prof:
+        cfg.update({
+            "fft_size": int(prof["n_fft"]),
+            "win_length": int(prof["win_length"]),
+            "hop_length": int(prof["hop_length"]),
+            "sample_rate": int(prof["sample_rate"]),
+            "num_mels": int(prof["n_mels"]),
+            "mel_fmin": float(prof["fmin"]),
+            "mel_fmax": float(prof["fmax"]),
+        })
+    return cfg
 
 MUSEUM_MODELS = {
     "tacotron1": {
@@ -95,13 +111,13 @@ MUSEUM_VOCODERS = {
 }
 
 
-def build_coqui_vocoder_config(voc_key: str, dataset_root: str, output_root: str) -> dict:
+def build_coqui_vocoder_config(voc_key: str, dataset_root: str, output_root: str, audio_profile: str = "22k_80mel") -> dict:
     base = dict(MUSEUM_VOCODERS[voc_key])
     return {
         **base,
         "run_name": f"vocoder_{voc_key}",
         "output_path": str(Path(output_root) / f"vocoder_{voc_key}"),
-        "audio": CANONICAL_AUDIO_CFG,
+        "audio": make_coqui_audio_cfg(audio_profile),
         "data_path": str(Path(dataset_root) / "wavs"),
         "epochs": 500,
         "save_step": 1000,
@@ -154,7 +170,7 @@ def _collect_dataset_chars_and_speakers(dataset_root: str):
     return "".join(sorted(chars_set)), sorted(speakers)
 
 
-def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> dict:
+def build_coqui_config(arch_key: str, dataset_root: str, output_root: str, audio_profile: str = "22k_80mel") -> dict:
     base = dict(MUSEUM_MODELS[arch_key])
     chars, speakers = _collect_dataset_chars_and_speakers(dataset_root)
     multi = len(speakers) != 1
@@ -163,7 +179,7 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> di
         **base,
         "run_name": f"museum_{arch_key}",
         "output_path": str(out_dir),
-        "audio": CANONICAL_AUDIO_CFG,
+        "audio": make_coqui_audio_cfg(audio_profile),
         "use_phonemes": False,
         "characters": {
             "characters_class": "TTS.tts.utils.text.characters.Graphemes",

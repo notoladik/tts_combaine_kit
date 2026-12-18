@@ -4,6 +4,45 @@ config.py — Канонические параметры мультиспике
 """
 
 from dataclasses import dataclass
+from typing import Dict
+
+AUDIO_PROFILES: Dict[str, Dict[str, float | int]] = {
+    "22k_80mel": {
+        "sample_rate": 22050,
+        "n_fft": 1024,
+        "win_length": 1024,
+        "hop_length": 256,
+        "n_mels": 80,
+        "fmin": 0.0,
+        "fmax": 11025.0,
+    },
+    "24k_100mel": {
+        "sample_rate": 24000,
+        "n_fft": 1024,
+        "win_length": 1024,
+        "hop_length": 256,
+        "n_mels": 100,
+        "fmin": 0.0,
+        "fmax": 12000.0,
+    },
+    "44k_128mel": {
+        "sample_rate": 44100,
+        "n_fft": 2048,
+        "win_length": 2048,
+        "hop_length": 512,
+        "n_mels": 128,
+        "fmin": 0.0,
+        "fmax": 22050.0,
+    },
+}
+
+
+def infer_audio_profile(sample_rate: int = 22050, n_mels: int = 80) -> str:
+    if int(sample_rate) >= 40000 or int(n_mels) >= 120:
+        return "44k_128mel"
+    if int(sample_rate) >= 23500 or int(n_mels) >= 96:
+        return "24k_100mel"
+    return "22k_80mel"
 
 # Базовые спецсимволы, пунктуация, маркеры просодии и русские + резервные IPA фонемы
 _CORE_SYMBOLS = [
@@ -34,7 +73,8 @@ EOS_ID = SYMBOL_TO_ID["~"]
 
 @dataclass
 class FrankensteinConfig:
-    # Единый стандарт аудио и мел-спектрограммы (совместим с музеем Coqui и Vocos/HiFi-GAN)
+    # Выборочный аудио-профиль (22k_80mel по умолчанию для 100% совместимости со старыми чекпоинтами)
+    audio_profile: str = "22k_80mel"
     sample_rate: int = 22050
     n_fft: int = 1024
     win_length: int = 1024
@@ -72,3 +112,17 @@ class FrankensteinConfig:
 
     # Вес штрафа GRL (0.0 на чисто русском старте; включается >0 при добавлении чужих языков)
     grl_lambda: float = 0.0
+
+    def __post_init__(self):
+        if self.audio_profile == "22k_80mel" and (self.sample_rate != 22050 or self.n_mels != 80):
+            self.audio_profile = infer_audio_profile(self.sample_rate, self.n_mels)
+            return
+        if self.audio_profile in AUDIO_PROFILES:
+            prof = AUDIO_PROFILES[self.audio_profile]
+            self.sample_rate = int(prof["sample_rate"])
+            self.n_fft = int(prof["n_fft"])
+            self.win_length = int(prof["win_length"])
+            self.hop_length = int(prof["hop_length"])
+            self.n_mels = int(prof["n_mels"])
+            self.fmin = float(prof["fmin"])
+            self.fmax = float(prof["fmax"])

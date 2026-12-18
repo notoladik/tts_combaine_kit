@@ -498,16 +498,41 @@ class ModularVocoderBridge:
             arch = arch or "vocos"
 
         gen_sd = ck.get("gen", ck.get("model", ck))
+        ck_mels = int(ck.get("n_mels") or self.cfg.n_mels)
+        ck_sr = int(ck.get("sample_rate") or self.cfg.sample_rate)
+        ck_fft = int(ck.get("n_fft") or self.cfg.n_fft)
+        ck_hop = int(ck.get("hop_length") or self.cfg.hop_length)
         if gen_cache_p is not None and not gen_cache_p.is_file() and isinstance(gen_sd, dict):
             try:
                 tmp_p = gen_cache_p.with_suffix(".tmp")
-                torch.save({"arch": arch, "gen": {k: v.detach().cpu() for k, v in gen_sd.items()}}, str(tmp_p))
+                torch.save({
+                    "arch": arch,
+                    "audio_profile": ck.get("audio_profile", ""),
+                    "sample_rate": ck_sr,
+                    "n_mels": ck_mels,
+                    "n_fft": ck_fft,
+                    "hop_length": ck_hop,
+                    "gen": {k: v.detach().cpu() for k, v in gen_sd.items()},
+                }, str(tmp_p))
                 tmp_p.replace(gen_cache_p)
                 print(f"[vocoder] Сохранён лёгкий локальный кэш генератора: {gen_cache_p.name}")
             except Exception as exc:
                 print(f"[vocoder warn] Не удалось сохранить локальный кэш генератора: {exc}")
 
-        gen = build_vocoder_generator(arch, n_mels=self.cfg.n_mels).to(dev).eval()
+        if ("n_mels" in ck and ck_mels != int(self.cfg.n_mels)) or ("hop_length" in ck and ck_hop != int(self.cfg.hop_length)):
+            raise RuntimeError(
+                f"Вокодер {ckpt_p.name} ({arch}) обучен под {ck_sr} Гц / {ck_mels} мел / hop={ck_hop}, "
+                f"а модель использует {self.cfg.sample_rate} Гц / {self.cfg.n_mels} мел / hop={self.cfg.hop_length}. "
+                f"Выбери вокодер того же профиля или BigVGAN v2 (авто 22k/24k/44k)!"
+            )
+
+        gen = build_vocoder_generator(
+            arch,
+            n_mels=self.cfg.n_mels,
+            sr=self.cfg.sample_rate,
+            n_fft=self.cfg.n_fft,
+            hop_length=self.cfg.hop_length,
+        ).to(dev).eval()
         try:
             gen.load_state_dict(gen_sd)
         except RuntimeError as exc:

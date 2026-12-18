@@ -66,7 +66,7 @@ class CanonicalMelExtractor(nn.Module):
         self.register_buffer("mel_basis", torch.from_numpy(basis))
         self.register_buffer("hann_win", torch.hann_window(cfg.win_length))
         # Legacy-атрибут для обратной совместимости старых чекпоинтов v1/музея (в v2 не используется)
-        self.retro_cutoff_bin = int(np.searchsorted(centers, cfg.retro_cutoff_hz))
+        self.retro_cutoff_bin = int(np.searchsorted(centers, getattr(cfg, "retro_cutoff_hz", 7600.0)))
 
     def forward(self, wav: torch.Tensor) -> torch.Tensor:
         """wav: [B, T_samples] -> log_mel: [B, n_mels, T_frames]"""
