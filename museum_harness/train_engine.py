@@ -387,8 +387,17 @@ def run_frankenstein_v2(args, finetune: bool = False):
         "--save-every", str(min(args.save_every, 500) if is_ft else args.save_every),
         "--eval-every", str(min(args.eval_every, 500) if is_ft else args.eval_every),
     ]
+    if getattr(args, "use_en_arpabet", False):
+        cmd.append("--use-en-arpabet")
     if is_ft:
-        cmd.extend(["--finetune-lora", "--target-speaker-id", str(target_sid)])
+        cmd.extend([
+            "--finetune-lora",
+            "--lora-r", str(getattr(args, "lora_r", 8)),
+            "--target-speaker-id", str(target_sid),
+        ])
+        raw_donor = str(getattr(args, "init_from", "auto") or "auto").strip()
+        if raw_donor.isdigit():
+            cmd.extend(["--donor-speaker-id", raw_donor])
         if base_src:
             cmd.extend(["--base-ckpt", base_src])
     _run(cmd)
@@ -1026,6 +1035,8 @@ def main():
     ap.add_argument("--target-speaker-id", default="auto")
     ap.add_argument("--init-from", default="auto")
     ap.add_argument("--audio-profile", default="22k_80mel", choices=["22k_80mel", "24k_100mel", "44k_128mel"])
+    ap.add_argument("--lora-r", type=int, default=8, help="Ранг LoRA для файнтюна Frankenstein v2")
+    ap.add_argument("--use-en-arpabet", action="store_true", help="Расширить словарь Frankenstein v2 под английский ARPAbet")
     ap.add_argument("--finetune", action="store_true", help="Режим дообучения нового голоса поверх базовой модели для любого движка")
     args = ap.parse_args()
 

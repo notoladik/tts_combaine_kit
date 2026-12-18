@@ -22,6 +22,7 @@ from frankenstein_engine.frontend_ru import text_to_phonemes_and_ids
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
 from frankenstein_engine.vocoder_bridge import (
     ModularVocoderBridge,
+    default_bigvgan_repo_for_cfg,
     discover_trained_vocoders,
     mel_to_wav_griffin_lim,
     resolve_remote_or_local_file,
@@ -765,6 +766,13 @@ def build_smart_vocoder_bridge(
         or (vocoder_mode in ("onnx", "museum_vocoder_pt", "vocos_ckpt", "nsf_hifigan_pt") and not v_src)
     )
     trained = discover_trained_vocoders(drive_dir) if (need_scan and drive_dir and Path(drive_dir).exists()) else []
+    target_n_mels = int(getattr(cfg, "n_mels", 80) or 80)
+    if trained and target_n_mels != 80 and not v_src:
+        want_tags = ("44k", "128mel") if target_n_mels >= 120 else ("24k", "100mel")
+        trained = [
+            tv for tv in trained
+            if any(tag in f"{tv.get('label', '')} {tv.get('path', '')}".lower() for tag in want_tags)
+        ]
 
     eff_mode = vocoder_mode
     v_onnx: Optional[str] = None
@@ -807,7 +815,7 @@ def build_smart_vocoder_bridge(
         elif eff_mode == "auto" and pt_cands:
             m_pt = str(pt_cands[0])
 
-    bg_repo = v_src if (eff_mode == "bigvgan_pt" and v_src) else "nvidia/bigvgan_v2_22khz_80band_256x"
+    bg_repo = v_src if (eff_mode == "bigvgan_pt" and v_src) else default_bigvgan_repo_for_cfg(cfg)
     cache_src = v_onnx or m_pt or v_src or bg_repo
     src_sig = _file_sig(Path(cache_src)) if (cache_src and Path(cache_src).is_file()) else (cache_src, -1, -1)
     cache_key = (eff_mode, src_sig, v_cfg, str(device), int(cfg.sample_rate), int(cfg.n_mels))
@@ -829,6 +837,14 @@ def build_smart_vocoder_bridge(
     if use_cache:
         _put_cache(_RUNTIME_VOCODER_CACHE, cache_key, bridge, max_items=4)
     return bridge
+
+
+def _mel_cfg_for_sr(sr: int, default_cfg: FrankensteinConfig):
+    if int(sr) == int(default_cfg.sample_rate):
+        return default_cfg
+    from frankenstein_v2.config_v2 import FrankensteinV2Config
+    prof = "44k_128mel" if int(sr) >= 40000 else ("24k_100mel" if int(sr) >= 23500 else "22k_80mel")
+    return FrankensteinV2Config(audio_profile=prof)
 
 
 def _synth_legacy_checkpoint(
@@ -981,7 +997,7 @@ def synth_single_universal(
                 stressed_parts.append(f"[spk:{sub_res.get('speaker_id', seg['speaker_id'])}] {sub_res.get('stressed', seg['text'])}")
                 last_res = sub_res
             full_wav = _mix_wav_segments_with_overlap(wav_ov_parts, sr_out)
-            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, _mel_cfg_for_sr(sr_out, cfg))
             base_out = dict(last_res or {})
             base_out.update({
                 "wav": full_wav,
@@ -1045,7 +1061,7 @@ def synth_single_universal(
                     phon_chunks.append(sub_res["phonemes"])
                 last_res = sub_res
             full_wav = _concat_wav_with_crossfade(wav_chunks, sr_out, crossfade_ms=20.0)
-            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, _mel_cfg_for_sr(sr_out, cfg))
             base_out = dict(last_res or {})
             base_out.update({
                 "wav": full_wav,
@@ -1138,7 +1154,7 @@ def synth_single_universal(
                 stressed_segs.append(sub_res.get("stressed", seg["text"]))
                 last_res = sub_res
             full_wav = _concat_wav_segments(wav_parts, sr_out)
-            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, cfg)
+            wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, _mel_cfg_for_sr(sr_out, cfg))
             base_out = dict(last_res or {})
             base_out.update({
                 "wav": full_wav,
@@ -1153,7 +1169,9 @@ def synth_single_universal(
     phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
 
     is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig", "legacy:vits2", "museum:vits")
-    voc = None if is_e2e else build_smart_vocoder_bridge(
+    is_v2_eng = eng in ("frankenstein_v2", "frankenstein_v2_finetune")
+    mel_cfg: Any = cfg
+    voc = None if (is_e2e or is_v2_eng) else build_smart_vocoder_bridge(
         drive_dir, cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
     )
 
@@ -1220,6 +1238,10 @@ def synth_single_universal(
         from frankenstein_v2.frontend_v2 import text_to_v2_inputs
 
         tts_v2, m_cfg, active_spks, ft_s = load_cached_v2_model(ckpt_file, dev)
+        mel_cfg = m_cfg
+        voc = build_smart_vocoder_bridge(
+            drive_dir, m_cfg, vocoder_mode=vocoder_mode, vocoder_source=vocoder_source, vocoder_config=vocoder_config, device=dev
+        )
         if speaker_id is None:
             used_sid = int(ft_s) if ft_s is not None else (active_spks[0] if active_spks else 0)
 
@@ -1402,7 +1424,7 @@ def synth_single_universal(
     else:
         raise ValueError(f"Неизвестный тип движка: {eng} ({ckpt_file})")
 
-    wav_mel = extract_canonical_mel_from_wav(wav, sr, cfg)
+    wav_mel = extract_canonical_mel_from_wav(wav, sr, mel_cfg)
     voc_label = "встроенный E2E" if is_e2e else (voc.pt_kind or "griffin_lim")
     return {
         "wav": wav,

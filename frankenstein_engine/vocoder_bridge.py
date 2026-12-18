@@ -250,11 +250,22 @@ def mel_to_wav_world(log_mel: np.ndarray, cfg: Optional[FrankensteinConfig] = No
     return wav
 
 
+def default_bigvgan_repo_for_cfg(cfg=None) -> str:
+    """Подбирает официальный NVIDIA BigVGAN v2 под (sample_rate, n_mels) модели."""
+    sr = int(getattr(cfg, "sample_rate", 22050) or 22050)
+    n_mels = int(getattr(cfg, "n_mels", 80) or 80)
+    if sr >= 40000 or n_mels >= 120:
+        return "nvidia/bigvgan_v2_44khz_128band_512x"
+    if sr >= 23500 or n_mels >= 96:
+        return "nvidia/bigvgan_v2_24khz_100band_256x"
+    return "nvidia/bigvgan_v2_22khz_80band_256x"
+
+
 class ModularVocoderBridge:
     """
     Единая обёртка вокодеров:
     - mode="auto" / onnx_path: ONNX HiFi-GAN/Vocos/PWG -> иначе Fast Griffin-Lim
-    - mode="bigvgan_pt": готовый NVIDIA BigVGAN v2 (22050 Гц, 80 мел, hop=256)
+    - mode="bigvgan_pt": готовый NVIDIA BigVGAN v2 (автовыбор 22k/80, 24k/100 или 44.1k/128)
     - mode="world": параметрический ретро-вокодер WORLD (pyworld)
     - mode="griffin_lim": всегда автономный Fast Griffin-Lim
     - mode="hifigan_pt": PyTorch jik876/hifi-gan (локально / Google Drive ID / URL)
@@ -272,7 +283,7 @@ class ModularVocoderBridge:
         vocos_ckpt: Optional[str] = None,
         vocos_config: Optional[str] = None,
         museum_vocoder_ckpt: Optional[str] = None,
-        bigvgan_repo: str = "nvidia/bigvgan_v2_22khz_80band_256x",
+        bigvgan_repo: Optional[str] = None,
         device: str = "auto",
     ):
         self.cfg = cfg or FrankensteinConfig()
@@ -311,7 +322,7 @@ class ModularVocoderBridge:
             return "cuda" if torch.cuda.is_available() else "cpu"
         return device
 
-    def _load_bigvgan_pt(self, repo_id: str, device: str):
+    def _load_bigvgan_pt(self, repo_id: Optional[str], device: str):
         import os
         import sys
         import subprocess
@@ -334,7 +345,12 @@ class ModularVocoderBridge:
             import bigvgan
 
         dev = self._pick_device(device)
-        target_repo = repo_id.strip() or "nvidia/bigvgan_v2_22khz_80band_256x"
+        auto_repo = default_bigvgan_repo_for_cfg(self.cfg)
+        raw_repo = (repo_id or "").strip()
+        if not raw_repo or (raw_repo == "nvidia/bigvgan_v2_22khz_80band_256x" and auto_repo != raw_repo):
+            target_repo = auto_repo
+        else:
+            target_repo = raw_repo
 
         # Грузим config.json и bigvgan_generator.pt напрямую через hf_hub_download,
         # чтобы обойти несовместимость BigVGAN._from_pretrained(proxies, resume_download)
@@ -492,7 +508,15 @@ class ModularVocoderBridge:
                 print(f"[vocoder warn] Не удалось сохранить локальный кэш генератора: {exc}")
 
         gen = build_vocoder_generator(arch, n_mels=self.cfg.n_mels).to(dev).eval()
-        gen.load_state_dict(gen_sd)
+        try:
+            gen.load_state_dict(gen_sd)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Вокодер {ckpt_p.name} ({arch}) не совместим с профилем модели "
+                f"({self.cfg.sample_rate} Гц / {self.cfg.n_mels} мел). "
+                f"Для 24к/44.1к моделей выбери режим BigVGAN v2 (подберётся автоматически) или вокодер того же профиля.\n"
+                f"Исходная ошибка: {exc}"
+            ) from exc
         self.pt_model = gen
         self.pt_kind = f"museum_vocoder:{arch}"
         self.pt_device = dev

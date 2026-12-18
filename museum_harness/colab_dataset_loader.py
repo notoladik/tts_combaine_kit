@@ -119,18 +119,18 @@ def _discover_audio_text_pairs(folder: Path) -> List[Tuple[Path, str]]:
     return pairs
 
 
-def _convert_and_clean_to_22k_wav(src_audio: Path, dst_wav: Path) -> Optional[float]:
+def _convert_and_clean_to_22k_wav(src_audio: Path, dst_wav: Path, target_sr: int = TARGET_SR) -> Optional[float]:
     """
     Принимает любой аудиофайл (44.1 / 48 / 24 / 16 кГц, стерео или моно, WAV/MP3/FLAC/OGG/M4A),
-    аккуратно обрезает краевую тишину, нормализует громкость и сохраняет в 22050 Гц, моно, PCM_16.
+    аккуратно обрезает краевую тишину, нормализует громкость и сохраняет в target_sr (22050/24000/44100 Гц), моно, PCM_16.
     Возвращает итоговую длительность в секундах или None, если клип пустой / выходит за рамки длительности.
     """
-    tmp_wav = dst_wav.with_suffix(".tmp22k.wav")
+    tmp_wav = dst_wav.with_suffix(".tmp_conv.wav")
     need_ffmpeg = src_audio.suffix.lower() != ".wav"
     if not need_ffmpeg:
         try:
             info = sf.info(str(src_audio))
-            if info.samplerate != TARGET_SR or info.channels != 1:
+            if info.samplerate != target_sr or info.channels != 1:
                 need_ffmpeg = True
         except Exception:
             need_ffmpeg = True
@@ -140,7 +140,7 @@ def _convert_and_clean_to_22k_wav(src_audio: Path, dst_wav: Path) -> Optional[fl
         subprocess.run(
             [
                 "ffmpeg", "-y", "-i", str(src_audio),
-                "-ac", "1", "-ar", str(TARGET_SR), "-c:a", "pcm_s16le",
+                "-ac", "1", "-ar", str(target_sr), "-c:a", "pcm_s16le",
                 "-loglevel", "error", str(tmp_wav),
             ],
             check=True,
@@ -187,7 +187,7 @@ def _convert_and_clean_to_22k_wav(src_audio: Path, dst_wav: Path) -> Optional[fl
         return None
 
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(dst_wav), cleaned, TARGET_SR, subtype="PCM_16")
+    sf.write(str(dst_wav), cleaned, target_sr, subtype="PCM_16")
     return dur
 
 
@@ -242,6 +242,7 @@ def prepare_colab_dataset(
     autofix_audio: bool = True,
     auto_stress: bool = True,
     reset_on_change: bool = True,
+    target_sr: Optional[int] = None,
 ):
     ds_dir.mkdir(parents=True, exist_ok=True)
     local_root = ds_dir.parent
@@ -261,7 +262,9 @@ def prepare_colab_dataset(
 
     state_sig = {
         "unpack_tar": bool(unpack_tar and tar_path is not None and tar_path.exists()),
+        "tar_name": tar_path.name if (unpack_tar and tar_path is not None and tar_path.exists()) else "",
         "tar_mtime": int(tar_path.stat().st_mtime) if (unpack_tar and tar_path is not None and tar_path.exists()) else 0,
+        "target_sr": int(target_sr) if target_sr else 0,
         "sources": [
             f"{s}:{int(Path(s).stat().st_mtime)}:{Path(s).stat().st_size}" if Path(s).exists() else s
             for s in sources
@@ -296,6 +299,18 @@ def prepare_colab_dataset(
             raise FileNotFoundError(
                 f"Не найден {tar_path} и не переданы архивы в DATASETS / UPLOAD_HERE!"
             )
+
+    eff_sr = int(target_sr) if (target_sr and int(target_sr) > 0) else 0
+    if eff_sr <= 0 and (ds_dir / "dataset_info.json").is_file():
+        try:
+            _dinfo = json.loads((ds_dir / "dataset_info.json").read_text(encoding="utf-8"))
+            eff_sr = int(_dinfo.get("sample_rate") or 0)
+        except Exception:
+            eff_sr = 0
+    if eff_sr <= 0:
+        eff_sr = TARGET_SR
+    if eff_sr != TARGET_SR:
+        print(f"[AUDIO SR] Обнаружен профиль датасета: {eff_sr} Гц (сохраняем родную частоту без даунсэмпла в 22050).")
 
     if sources:
         dl_tmp = local_root / "_extra_dl"
@@ -346,7 +361,7 @@ def prepare_colab_dataset(
             voice_all_rows = []
             for j, (wav_src, raw_txt) in enumerate(pairs, 1):
                 dst_rel = f"wavs/{spk_name}_{j:05d}.wav"
-                dur = _convert_and_clean_to_22k_wav(wav_src, ds_dir / dst_rel)
+                dur = _convert_and_clean_to_22k_wav(wav_src, ds_dir / dst_rel, target_sr=eff_sr)
                 if dur is None:
                     skipped += 1
                     continue
@@ -390,7 +405,7 @@ def prepare_colab_dataset(
                 }
             print(
                 f"[OK] Голос '{spk_name}' (слот {sid}): принято {added} фраз ({total_sec / 60.0:.1f} мин, "
-                f"автоконвертация -> 22050 Гц моно), отсеяно по длительности: {skipped}"
+                f"автоконвертация -> {eff_sr} Гц моно), отсеяно по длительности: {skipped}"
             )
 
         train_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in train_rows) + "\n", encoding="utf-8")
@@ -416,25 +431,25 @@ def prepare_colab_dataset(
         shutil.rmtree(dl_tmp, ignore_errors=True)
         shutil.rmtree(unp_tmp, ignore_errors=True)
 
-    # Быстрая страховка уже лежащих WAV (пропускает чистые 22050 Гц моно PCM_16 без запуска ffmpeg!)
+    # Быстрая страховка уже лежащих WAV (пропускает чистые eff_sr Гц моно PCM_16 без запуска ffmpeg!)
     if autofix_audio and (ds_dir / "wavs").exists():
         converted = 0
         for wp in sorted((ds_dir / "wavs").glob("*.wav")):
             try:
                 info = sf.info(str(wp))
-                if info.samplerate == TARGET_SR and info.channels == 1 and info.subtype == "PCM_16":
+                if info.samplerate == eff_sr and info.channels == 1 and info.subtype == "PCM_16":
                     continue
             except Exception:
                 pass
             fixed = wp.with_suffix(".fixed.wav")
             subprocess.run(
-                ["ffmpeg", "-y", "-i", str(wp), "-ac", "1", "-ar", str(TARGET_SR), "-c:a", "pcm_s16le", "-loglevel", "error", str(fixed)],
+                ["ffmpeg", "-y", "-i", str(wp), "-ac", "1", "-ar", str(eff_sr), "-c:a", "pcm_s16le", "-loglevel", "error", str(fixed)],
                 check=True,
             )
             fixed.replace(wp)
             converted += 1
         if converted:
-            print(f"[AUTOFIX] Автоматически приведено к 22050 Гц моно: {converted} файлов.")
+            print(f"[AUTOFIX] Автоматически приведено к {eff_sr} Гц моно: {converted} файлов.")
     if reset_on_change and (ds_dir / "train_manifest.jsonl").exists():
         state_file.write_text(json.dumps(state_sig, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

@@ -436,8 +436,8 @@ def run_singing_synth(
     drive_dir = Path((base_dir_str or "").strip() or DEFAULT_DRIVE_DIR)
     voc = build_smart_vocoder_bridge(
         drive_dir,
-        FrankensteinConfig(),
-        vocoder_mode=vocoder_mode or "vocos_ckpt",
+        m_cfg,
+        vocoder_mode=vocoder_mode or "auto_with_bigvgan",
         vocoder_source=(vocoder_source or "").strip(),
         device=dev,
     )
