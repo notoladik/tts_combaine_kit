@@ -213,6 +213,7 @@ class FrankensteinTTSv2(nn.Module):
         pitch_deltas: Optional[torch.Tensor] = None,
         pause_ms: Optional[torch.Tensor] = None,
         solver: str = "midpoint",
+        sway_coef: float = -1.0,
         whisper_levels: Optional[torch.Tensor] = None,
         breath_flags: Optional[torch.Tensor] = None,
         whisper_level: float = 0.0,
@@ -338,6 +339,7 @@ class FrankensteinTTSv2(nn.Module):
             solver=solver,
             init_mel=init_mel,
             init_mask=init_mask,
+            sway_coef=sway_coef,
         )
         # Whisper weakens lower harmonics locally over the aligned phoneme frames.
         if wl_f is not None and float(wl_f.max()) > 0.01:

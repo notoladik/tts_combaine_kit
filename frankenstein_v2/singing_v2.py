@@ -414,9 +414,13 @@ def main():
     ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
     cfg = FrankensteinV2Config(**ck.get("config", {}))
     tts = FrankensteinTTSv2(cfg).to(dev).eval()
-    if ck.get("is_lora"):
+    sd = ck.get("model", {})
+    has_lora_keys = any(".lora_a." in k or ".lora_b." in k for k in sd.keys())
+    if has_lora_keys:
         tts.enable_lora_finetune(new_speaker_id=int(ck.get("finetune_speaker_id") or 5), donor_speaker_id=0)
-    tts.load_state_dict(ck["model"], strict=False)
+    tts.load_state_dict(sd, strict=False)
+    if has_lora_keys:
+        tts.merge_lora_weights()
 
     res = synthesize_ust(
         tts,

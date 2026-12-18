@@ -293,8 +293,17 @@ class LoRAConv1d(nn.Module):
             padding=base.padding,
             dilation=base.dilation,
             bias=False,
+            device=base.weight.device,
+            dtype=base.weight.dtype,
         )
-        self.lora_b = nn.Conv1d(rank, base.out_channels, kernel_size=1, bias=False)
+        self.lora_b = nn.Conv1d(
+            rank,
+            base.out_channels,
+            kernel_size=1,
+            bias=False,
+            device=base.weight.device,
+            dtype=base.weight.dtype,
+        )
         nn.init.kaiming_uniform_(self.lora_a.weight, a=math.sqrt(5))
         nn.init.zeros_(self.lora_b.weight)
 
@@ -304,6 +313,7 @@ class LoRAConv1d(nn.Module):
     @torch.no_grad()
     def merge_to_conv1d(self) -> nn.Conv1d:
         """Сливает LoRA-дельту обратно в обычный nn.Conv1d для чистого инференса и экспорта в ONNX."""
+        dev, dt = self.base.weight.device, self.base.weight.dtype
         merged = nn.Conv1d(
             self.base.in_channels,
             self.base.out_channels,
@@ -312,9 +322,13 @@ class LoRAConv1d(nn.Module):
             padding=self.base.padding,
             dilation=self.base.dilation,
             bias=self.base.bias is not None,
-        ).to(device=self.base.weight.device, dtype=self.base.weight.dtype)
+        ).to(device=dev, dtype=dt)
         # lora_b: [out, r, 1], lora_a: [r, in, k] -> delta: [out, in, k]
-        delta = torch.einsum("or,rik->oik", self.lora_b.weight.squeeze(-1), self.lora_a.weight) * self.scale
+        delta = torch.einsum(
+            "or,rik->oik",
+            self.lora_b.weight.to(device=dev, dtype=dt).squeeze(-1),
+            self.lora_a.weight.to(device=dev, dtype=dt),
+        ) * self.scale
         merged.weight.copy_(self.base.weight + delta)
         if self.base.bias is not None and merged.bias is not None:
             merged.bias.copy_(self.base.bias)
@@ -499,12 +513,24 @@ class OTCFMDecoder(nn.Module):
         solver: str = "midpoint",
         init_mel: Optional[torch.Tensor] = None,
         init_mask: Optional[torch.Tensor] = None,
+        sway_coef: float = -1.0,
     ) -> torch.Tensor:
         b, _, t_mel = h_frame.shape
         device = h_frame.device
         x = torch.randn(b, self.n_mels, t_mel, device=device, dtype=h_frame.dtype) * float(temperature) * frame_mask
         steps = max(1, int(n_steps))
-        dt = 1.0 / steps
+        u_grid = [float(i) / float(steps) for i in range(steps + 1)]
+        sc = float(sway_coef)
+        if abs(sc) > 1e-6:
+            # F5-TTS Sway Sampling: при sway_coef < 0 (обычно -1.0) шаги ODE сгущаются у t ~ 0,
+            # где формируются фонемы и чёткость дикции, бесплатно улучшая качество на 8–12 шагах.
+            sc = max(-1.0, min(1.0, sc))
+            t_grid = [0.0] + [
+                min(1.0, max(0.0, u + sc * (math.cos(0.5 * math.pi * u) - 1.0 + u)))
+                for u in u_grid[1:-1]
+            ] + [1.0]
+        else:
+            t_grid = u_grid
         zero_h = torch.zeros_like(h_frame)
         zero_c = torch.zeros_like(cond_vec)
 
@@ -547,7 +573,11 @@ class OTCFMDecoder(nn.Module):
             return self.forward_velocity(x_cur, t_vec, h_frame, cond_vec, frame_mask, mel_ctx, span_mask)
 
         for i in range(steps):
-            t0 = i * dt
+            t0 = t_grid[i]
+            t1 = t_grid[i + 1]
+            dt = t1 - t0
+            if dt <= 1e-8:
+                continue
             v1 = _vel(x, t0)
             if solver == "midpoint":
                 x_mid = (x + 0.5 * dt * v1) * frame_mask
@@ -556,7 +586,7 @@ class OTCFMDecoder(nn.Module):
             else:
                 x = (x + dt * v1) * frame_mask
             if use_init:
-                t_next = min(1.0, (i + 1) * dt)
+                t_next = min(1.0, t1)
                 repl = (1.0 - (1.0 - self.sigma_min) * t_next) * base_noise + t_next * target_n
                 x = torch.where(keep.expand_as(x) > 0, repl, x) * frame_mask
         out = self._denorm_mel(x) * frame_mask

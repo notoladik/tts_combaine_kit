@@ -12,6 +12,7 @@ ARPAbet/IPA, пение .ust/.ustx) и всех остальных движко�
 
 import argparse
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -53,6 +54,129 @@ DEFAULT_DRIVE_DIR = (
 )
 OUT_DIR = ROOT_DIR / "eval_outputs" / "pc_gui"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+PRESETS_FILE = OUT_DIR / "voice_presets.json"
+
+
+def _load_presets_dict() -> Dict[str, Dict[str, Any]]:
+    if not PRESETS_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(PRESETS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_presets_dict(data: Dict[str, Dict[str, Any]]) -> None:
+    PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PRESETS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def save_voice_preset(
+    preset_name: str,
+    engine_target: str,
+    model_path: str,
+    custom_model_source: str,
+    speaker_id: int,
+    auto_stress: bool,
+    auto_split: bool,
+    length_scale: float,
+    pitch_shift: float,
+    noise_scale: float,
+    variation_scale: float,
+    speaker_weighting: str,
+    morph_speaker_b: str,
+    morph_alpha: float,
+    v2_ref_audio: Optional[str],
+    v2_cfg_scale: float,
+    v2_n_timesteps: int,
+    v2_solver: str,
+    v2_sway_coef: float,
+    v2_whisper_level: float,
+    v2_seed_str: str,
+    vocoder_mode: str,
+    vocoder_source: str,
+):
+    name = (preset_name or "").strip()
+    if not name:
+        raise gr.Error("Введите название пресета перед сохранением!")
+    presets = _load_presets_dict()
+    presets[name] = {
+        "engine_target": engine_target or "auto",
+        "model_path": (model_path or "").strip(),
+        "custom_model_source": (custom_model_source or "").strip(),
+        "speaker_id": int(speaker_id) if speaker_id is not None else 0,
+        "auto_stress": bool(auto_stress),
+        "auto_split": bool(auto_split),
+        "length_scale": float(length_scale),
+        "pitch_shift": float(pitch_shift),
+        "noise_scale": float(noise_scale),
+        "variation_scale": float(variation_scale),
+        "speaker_weighting": (speaker_weighting or "").strip(),
+        "morph_speaker_b": (morph_speaker_b or "").strip(),
+        "morph_alpha": float(morph_alpha or 0.0),
+        "v2_ref_audio": str(v2_ref_audio) if v2_ref_audio else "",
+        "v2_cfg_scale": float(v2_cfg_scale),
+        "v2_n_timesteps": int(v2_n_timesteps),
+        "v2_solver": v2_solver or "euler",
+        "v2_sway_coef": float(v2_sway_coef),
+        "v2_whisper_level": float(v2_whisper_level or 0.0),
+        "v2_seed_str": (v2_seed_str or "").strip(),
+        "vocoder_mode": vocoder_mode or "vocos_ckpt",
+        "vocoder_source": (vocoder_source or "").strip(),
+    }
+    _save_presets_dict(presets)
+    names = sorted(presets.keys(), key=str.lower)
+    return gr.update(choices=names, value=name), f"Пресет «{name}» сохранён в `{PRESETS_FILE.name}`."
+
+
+def load_voice_preset(preset_name: str):
+    presets = _load_presets_dict()
+    if not preset_name or preset_name not in presets:
+        raise gr.Error("Выберите существующий пресет для загрузки!")
+    p = presets[preset_name]
+    ref_p = (p.get("v2_ref_audio") or "").strip()
+    ref_val = ref_p if (ref_p and Path(ref_p).is_file()) else None
+    mp = p.get("model_path", "")
+    info = inspect_selected_model(mp, fast_only=True) if mp else ""
+    return (
+        p.get("engine_target", "auto"),
+        mp,
+        p.get("custom_model_source", ""),
+        int(p.get("speaker_id", 0)),
+        bool(p.get("auto_stress", True)),
+        bool(p.get("auto_split", True)),
+        float(p.get("length_scale", 1.0)),
+        float(p.get("pitch_shift", 0.0)),
+        float(p.get("noise_scale", 0.35)),
+        float(p.get("variation_scale", 0.0)),
+        p.get("speaker_weighting", ""),
+        p.get("morph_speaker_b", ""),
+        float(p.get("morph_alpha", 0.0)),
+        ref_val,
+        float(p.get("v2_cfg_scale", 1.5)),
+        int(p.get("v2_n_timesteps", 10)),
+        p.get("v2_solver", "euler"),
+        float(p.get("v2_sway_coef", -1.0)),
+        float(p.get("v2_whisper_level", 0.0)),
+        p.get("v2_seed_str", ""),
+        p.get("vocoder_mode", "vocos_ckpt"),
+        p.get("vocoder_source", ""),
+        info,
+        preset_name,
+        f"Загружен пресет «{preset_name}».",
+    )
+
+
+def delete_voice_preset(preset_name: str):
+    presets = _load_presets_dict()
+    if preset_name and preset_name in presets:
+        del presets[preset_name]
+        _save_presets_dict(presets)
+        names = sorted(presets.keys(), key=str.lower)
+        return gr.update(choices=names, value=(names[0] if names else None)), f"Пресет «{preset_name}» удалён."
+    names = sorted(presets.keys(), key=str.lower)
+    return gr.update(choices=names, value=(names[0] if names else None)), "Пресет не найден."
 
 
 def fast_scan_models(base_dir_str: str) -> List[str]:
@@ -172,6 +296,7 @@ def run_speech_synth(
     text: str,
     speaker_id: int,
     auto_stress: bool,
+    auto_split: bool,
     length_scale: float,
     pitch_shift: float,
     noise_scale: float,
@@ -183,6 +308,7 @@ def run_speech_synth(
     v2_cfg_scale: float,
     v2_n_timesteps: int,
     v2_solver: str,
+    v2_sway_coef: float,
     v2_whisper_level: float,
     v2_seed_str: str,
     vocoder_mode: str,
@@ -217,10 +343,12 @@ def run_speech_synth(
         vocoder_mode=vocoder_mode or "vocos_ckpt",
         vocoder_source=(vocoder_source or "").strip(),
         auto_stress=bool(auto_stress),
+        auto_split=bool(auto_split),
         device=device_choice or "cpu",
         v2_n_timesteps=steps_val,
         v2_cfg_scale=cfg_val,
         v2_solver=v2_solver or "midpoint",
+        v2_sway_coef=float(v2_sway_coef),
         v2_whisper_level=float(v2_whisper_level or 0.0),
         v2_random_seed=seed_val,
         v2_ref_audio=v2_ref_audio,
@@ -254,8 +382,9 @@ def run_speech_synth(
 
     dur = len(res["wav"]) / max(1, int(res["sr"]))
     rtf = elapsed / max(0.01, dur)
+    chunks_info = f" | Фраз склеено: {res['chunks_count']}" if res.get("chunks_count") else ""
     meta_txt = (
-        f"Готово за {elapsed:.2f} с (звук {dur:.2f} с, RTF={rtf:.2f}x)\n"
+        f"Готово за {elapsed:.2f} с (звук {dur:.2f} с, RTF={rtf:.2f}x{chunks_info})\n"
         f"Модель: {res.get('model_label')}\n"
         f"Вокодер: {res.get('vocoder_label')} | Слот: {res.get('speaker_id')} | Доступные слоты: {res.get('active_speakers')}\n"
         f"Микс: {res.get('mix_recipe') or '-'}\n"
@@ -565,6 +694,25 @@ def build_app() -> gr.Blocks:
                     placeholder="Оставьте пустым, чтобы брать модель из списка выше",
                 )
 
+                init_presets = sorted(_load_presets_dict().keys(), key=str.lower)
+                with gr.Accordion("Пресеты голосов (сохранить / загрузить любимые связки)", open=False):
+                    with gr.Row():
+                        preset_dd = gr.Dropdown(
+                            label="Сохранённые пресеты",
+                            choices=init_presets,
+                            value=(init_presets[0] if init_presets else None),
+                            scale=2,
+                        )
+                        preset_name_in = gr.Textbox(
+                            label="Имя нового/обновляемого пресета",
+                            placeholder="например: Денис_v2_быстрый",
+                            scale=2,
+                        )
+                        preset_load_btn = gr.Button("Загрузить", variant="secondary", scale=1)
+                        preset_save_btn = gr.Button("Сохранить", variant="primary", scale=1)
+                        preset_del_btn = gr.Button("Удалить", scale=1)
+                    preset_status_md = gr.Markdown("")
+
                 text_in = gr.Textbox(
                     label="Текст для озвучки (поддерживает теги v2 и <spk:N>)",
                     lines=4,
@@ -583,6 +731,7 @@ def build_app() -> gr.Blocks:
                 with gr.Row():
                     speaker_id_in = gr.Number(label="Слот голоса (speaker_id)", value=0, precision=0)
                     auto_stress_in = gr.Checkbox(label="Авто-ударения и «ё»", value=True)
+                    auto_split_in = gr.Checkbox(label="Авто-разбиение длинного текста", value=True)
                     len_scale_in = gr.Slider(label="Темп (length_scale: <1 быстрее)", minimum=0.5, maximum=1.8, step=0.05, value=1.0)
                     pitch_in = gr.Slider(label="Сдвиг тона (полутоны)", minimum=-12.0, maximum=12.0, step=0.5, value=0.0)
 
@@ -596,6 +745,13 @@ def build_app() -> gr.Blocks:
                             v2_cfg_in = gr.Slider(label="Сила подсказки (cfg_scale: 1.0 быстрее в 2x)", minimum=0.5, maximum=5.0, step=0.1, value=1.5)
                             v2_steps_in = gr.Slider(label="Шаги OT-CFM (меньше = быстрее на CPU)", minimum=4, maximum=32, step=2, value=10)
                             v2_solver_in = gr.Dropdown(label="Решатель ODE (euler в 2x быстрее на CPU)", choices=["euler", "midpoint"], value="euler")
+                            v2_sway_in = gr.Slider(
+                                label="Sway-sampling (F5-TTS: -1.0 чётче дикция, 0.0 равномерно)",
+                                minimum=-1.0,
+                                maximum=0.5,
+                                step=0.1,
+                                value=-1.0,
+                            )
                     with gr.Row():
                         noise_in = gr.Slider(label="Разброс длительности / шума (dur_noise / noise_scale)", minimum=0.0, maximum=1.2, step=0.05, value=0.35)
                         v2_whisp_in = gr.Slider(label="Общий уровень шёпота (whisper_level)", minimum=0.0, maximum=1.0, step=0.05, value=0.0)
@@ -747,13 +903,36 @@ def build_app() -> gr.Blocks:
             outputs=[model_dd, sing_model_dd, voc_src_in, model_info_out],
         )
 
+        preset_fields = [
+            engine_dd, model_dd, custom_src_in,
+            speaker_id_in, auto_stress_in, auto_split_in, len_scale_in, pitch_in, noise_in, var_in,
+            weighting_in, morph_b_in, morph_a_in,
+            v2_ref_audio_in, v2_cfg_in, v2_steps_in, v2_solver_in, v2_sway_in, v2_whisp_in, v2_seed_in,
+            voc_mode_in, voc_src_in,
+        ]
+        preset_save_btn.click(
+            save_voice_preset,
+            inputs=[preset_name_in, *preset_fields],
+            outputs=[preset_dd, preset_status_md],
+        )
+        preset_load_btn.click(
+            load_voice_preset,
+            inputs=[preset_dd],
+            outputs=[*preset_fields, model_info_out, preset_name_in, preset_status_md],
+        )
+        preset_del_btn.click(
+            delete_voice_preset,
+            inputs=[preset_dd],
+            outputs=[preset_dd, preset_status_md],
+        )
+
         synth_btn.click(
             run_speech_synth,
             inputs=[
                 base_dir_in, engine_dd, model_dd, custom_src_in, text_in,
-                speaker_id_in, auto_stress_in, len_scale_in, pitch_in, noise_in, var_in,
+                speaker_id_in, auto_stress_in, auto_split_in, len_scale_in, pitch_in, noise_in, var_in,
                 weighting_in, morph_b_in, morph_a_in,
-                v2_ref_audio_in, v2_cfg_in, v2_steps_in, v2_solver_in, v2_whisp_in, v2_seed_in,
+                v2_ref_audio_in, v2_cfg_in, v2_steps_in, v2_solver_in, v2_sway_in, v2_whisp_in, v2_seed_in,
                 voc_mode_in, voc_src_in, device_in,
             ],
             outputs=[audio_out, spec_out, meta_out],
