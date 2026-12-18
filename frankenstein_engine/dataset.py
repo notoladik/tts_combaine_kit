@@ -80,8 +80,12 @@ class FrankensteinDataset(Dataset):
             if not line.strip():
                 continue
             row = json.loads(line)
-            if "phoneme_ids" not in row or "lang_ids" not in row:
+            if row.get("text"):
                 _, pids, lids = text_to_phonemes_and_ids(row["text"])
+                row["phoneme_ids"] = pids
+                row["lang_ids"] = lids
+            elif "phoneme_ids" not in row or "lang_ids" not in row:
+                _, pids, lids = text_to_phonemes_and_ids("")
                 row["phoneme_ids"] = pids
                 row["lang_ids"] = lids
             spk = int(row.get("speaker_id", 0))

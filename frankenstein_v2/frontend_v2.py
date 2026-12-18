@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Tuple
 from frankenstein_engine.frontend_ru import (
     TOKEN_PATTERN,
     latin_word_to_ru_cyrillic,
+    normalize_text_for_frontend,
     ru_word_to_phonemes,
 )
 from .config_v2 import ARPABET_EN_SYMBOLS, SYMBOL_TO_ID_V2, SYMBOL_TO_ID_V2_EN
@@ -166,6 +167,16 @@ def ipa_to_tokens(ipa_str: str, use_en_arpabet: bool = False) -> List[str]:
         else:
             for ru_ch in _ARPABET_TO_RU.get(arp, ""):
                 out.append(ru_ch)
+    if not use_en_arpabet and out:
+        # Переводим собранную русскую транскрипцию в канонические IPA-токены 140-токенного словаря
+        ru_str = "".join(out)
+        ph_out: List[str] = []
+        for tok in re.findall(r"\+?[А-Яа-яЁё\+]+|[,.:!?\- ]", ru_str):
+            if tok in ",.:!?- ":
+                ph_out.append(tok)
+            else:
+                ph_out.extend(ru_word_to_phonemes(tok))
+        return ph_out
     return out
 
 
@@ -210,7 +221,8 @@ def _encode_plain_chunk(
     if emph:
         _add("<EMPH>", 0, 1.0, 0.0)
 
-    parts = TOKEN_PATTERN.findall(text)
+    norm_chunk = normalize_text_for_frontend(text)
+    parts = TOKEN_PATTERN.findall(norm_chunk)
     for part in parts:
         if part in ("<sp1>", "<sp2>", "<sp3>"):
             _add(part, 0, rate, pitch_delta)
@@ -226,9 +238,10 @@ def _encode_plain_chunk(
                 _add(" ", 1, 1.0, 0.0)
             else:
                 ru_approx = latin_word_to_ru_cyrillic(part)
-                for p in ru_word_to_phonemes(ru_approx):
-                    _add(p, 1, rate, pitch_delta)
-                _add(" ", 1, 1.0, 0.0)
+                for sub_w in ru_approx.split():
+                    for p in ru_word_to_phonemes(sub_w):
+                        _add(p, 1, rate, pitch_delta)
+                    _add(" ", 1, 1.0, 0.0)
         else:
             for p in ru_word_to_phonemes(part):
                 _add(p, 0, rate, pitch_delta)
@@ -323,6 +336,8 @@ def text_to_v2_inputs(
             elif m.group("ipainner") is not None:
                 ipa_toks = ipa_to_tokens(m.group("ipainner") or "", use_en_arpabet=use_en_arpabet)
                 if ipa_toks:
+                    if ipa_toks[-1] != " ":
+                        ipa_toks = list(ipa_toks) + [" "]
                     _extend((
                         ipa_toks,
                         [1 if use_en_arpabet else 0] * len(ipa_toks),
