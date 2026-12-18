@@ -405,6 +405,15 @@ def run_singing_synth(
     base_midi_str: str,
     n_timesteps: int,
     cfg_scale: float,
+    sway_coef: float,
+    use_ust_pitch: bool,
+    glide_ms: float,
+    vibrato_depth: float,
+    vibrato_rate_hz: float,
+    auto_breath: bool,
+    dynamic_energy: bool,
+    tuner_strength: float,
+    tuner_mode: str,
     vocoder_mode: str,
     vocoder_source: str,
     device_choice: str,
@@ -415,7 +424,7 @@ def run_singing_synth(
     if not mp or not Path(mp).is_file():
         raise gr.Error("Выберите чекпоинт Frankenstein v2 (.pt) для пения!")
 
-    from frankenstein_v2.singing_v2 import synthesize_ust
+    from frankenstein_v2.singing_v2 import synthesize_ust, tune_singing_wav
     from museum_harness.infer_custom_text import build_smart_vocoder_bridge
 
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device_choice == "auto" else device_choice
@@ -445,10 +454,37 @@ def run_singing_synth(
         pitch_shift_semitones=float(pitch_shift),
         n_timesteps=int(n_timesteps),
         cfg_scale=float(cfg_scale),
+        sway_coef=float(sway_coef),
+        use_ust_pitch=bool(use_ust_pitch),
+        glide_ms=float(glide_ms),
+        vibrato_depth=float(vibrato_depth),
+        vibrato_rate_hz=float(vibrato_rate_hz),
+        auto_breath=bool(auto_breath),
+        dynamic_energy=bool(dynamic_energy),
         device=torch.device(dev),
     )
     wav = voc.decode(res["mel"])
     sr = int(m_cfg.sample_rate)
+
+    tuner_line = ""
+    if float(tuner_strength or 0.0) > 0.0:
+        wav, t_st = tune_singing_wav(
+            wav,
+            sr=sr,
+            target_midi_curve=res["target_midi_curve"],
+            voiced_mask=res["voiced_frame_mask"],
+            hop_length=int(m_cfg.hop_length),
+            strength=float(tuner_strength),
+            mode=tuner_mode or "octave_concert",
+        )
+        if t_st.get("applied"):
+            tuner_line = (
+                f"\nWORLD-тюнер ({t_st['mode']}, сила={t_st['strength']:.2f}, сдвиг регистра={t_st['reg_shift_semi']:+.1f} пт): "
+                f"отклонение {t_st['err_before_cents']:.0f} -> {t_st['err_after_cents']:.0f} центов"
+            )
+        else:
+            tuner_line = f"\nWORLD-тюнер пропущен ({t_st.get('backend', 'unknown')})"
+
     elapsed = time.perf_counter() - t0
 
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -458,7 +494,9 @@ def run_singing_synth(
     dur = len(wav) / max(1, sr)
     info = (
         f"Спето за {elapsed:.2f} с (длительность {dur:.2f} с, RTF={elapsed / max(0.01, dur):.2f}x)\n"
-        f"Нот: {res['notes_count']} | Опорная нота MIDI: {res['base_midi']}\n"
+        f"Нот: {res['notes_count']} | Фраз: {res['phrases_count']} | Опорная нота MIDI: {res['base_midi']:.1f} | "
+        f"Кривых из файла: {res.get('pitch_curves_used', 0)} | Вдохов: {res.get('breaths_inserted', 0)}"
+        f"{tuner_line}\n"
         f"Файл: {wav_path}"
     )
     return str(wav_path), info
@@ -807,14 +845,70 @@ def build_app() -> gr.Blocks:
                 with gr.Row():
                     sing_steps_in = gr.Slider(label="Шаги OT-CFM", minimum=4, maximum=32, step=2, value=12)
                     sing_cfg_in = gr.Slider(label="cfg_scale", minimum=0.5, maximum=5.0, step=0.1, value=1.5)
+                    sing_sway_in = gr.Slider(label="Sway-sampling (-1.0 чётче)", minimum=-1.0, maximum=0.5, step=0.1, value=-1.0)
                     sing_voc_in = gr.Dropdown(
                         label="Вокодер",
                         choices=["vocos_ckpt", "nsf_hifigan_pt", "bigvgan_pt", "griffin_lim"],
                         value="vocos_ckpt",
                     )
+                with gr.Accordion("Покадровый питч, глайд и вибрато (опционально)", open=True):
+                    with gr.Row():
+                        sing_use_ust_pitch_in = gr.Checkbox(
+                            label="Читать кривые питча и VBR из .ust / .ustx (PBS/PBW/pitd)",
+                            value=True,
+                        )
+                        sing_glide_in = gr.Slider(
+                            label="Авто-глайд между нотами (мс, 0 = выкл)",
+                            minimum=0.0,
+                            maximum=150.0,
+                            step=5.0,
+                            value=50.0,
+                        )
+                    with gr.Row():
+                        sing_vib_depth_in = gr.Slider(
+                            label="Авто-вибрато: глубина (полутоны, 0 = выкл)",
+                            minimum=0.0,
+                            maximum=0.8,
+                            step=0.05,
+                            value=0.25,
+                        )
+                        sing_vib_rate_in = gr.Slider(
+                            label="Авто-вибрато: частота (Гц)",
+                            minimum=3.0,
+                            maximum=8.0,
+                            step=0.1,
+                            value=5.3,
+                        )
+                with gr.Accordion("Опционально: живые вдохи, динамика и WORLD-тюнер высоты", open=False):
+                    with gr.Row():
+                        sing_auto_breath_in = gr.Checkbox(
+                            label="Живые вдохи (<BREATH>) на паузах и тегах br/AP",
+                            value=False,
+                        )
+                        sing_dyn_energy_in = gr.Checkbox(
+                            label="Динамика энергии (атака/наполнение/затухание + Intensity/dyn)",
+                            value=False,
+                        )
+                    with gr.Row():
+                        sing_tuner_strength_in = gr.Slider(
+                            label="WORLD-тюнер высоты (0 = выкл, 0.75 = мягкая доводка, 1.0 = жёстко)",
+                            minimum=0.0,
+                            maximum=1.0,
+                            step=0.05,
+                            value=0.0,
+                        )
+                        sing_tuner_mode_in = gr.Dropdown(
+                            label="Режим тюнера",
+                            choices=[
+                                ("Концертный строй в родной октаве (A4=440)", "octave_concert"),
+                                ("Точные MIDI-ноты партитуры", "exact_midi"),
+                                ("Только относительные интервалы", "relative"),
+                            ],
+                            value="octave_concert",
+                        )
                 sing_btn = gr.Button("Спеть партию", variant="primary")
                 sing_audio_out = gr.Audio(label="Вокал (WAV)", type="filepath")
-                sing_info_out = gr.Textbox(label="Информация о партии", lines=3, interactive=False)
+                sing_info_out = gr.Textbox(label="Информация о партии", lines=4, interactive=False)
 
             with gr.Tab("3. Бенчмарк вокодеров (CPU / GPU)"):
                 gr.Markdown("Быстрый замер скорости декодирования 3-секундного мела на твоём процессоре или видеокарте.")
@@ -942,7 +1036,10 @@ def build_app() -> gr.Blocks:
             run_singing_synth,
             inputs=[
                 base_dir_in, sing_model_dd, ust_in, sing_part_in, sing_spk_in,
-                sing_pitch_in, sing_base_midi_in, sing_steps_in, sing_cfg_in,
+                sing_pitch_in, sing_base_midi_in, sing_steps_in, sing_cfg_in, sing_sway_in,
+                sing_use_ust_pitch_in, sing_glide_in, sing_vib_depth_in, sing_vib_rate_in,
+                sing_auto_breath_in, sing_dyn_energy_in,
+                sing_tuner_strength_in, sing_tuner_mode_in,
                 sing_voc_in, voc_src_in, device_in,
             ],
             outputs=[sing_audio_out, sing_info_out],

@@ -221,6 +221,8 @@ class FrankensteinTTSv2(nn.Module):
         init_mask: Optional[torch.Tensor] = None,
         forced_durations: Optional[torch.Tensor] = None,
         forced_f0_semi: Optional[torch.Tensor] = None,
+        forced_f0_frame: Optional[torch.Tensor] = None,
+        energy_delta_frame: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -326,8 +328,53 @@ class FrankensteinTTSv2(nn.Module):
         if wl is not None:
             wl_f = torch.bmm(wl.unsqueeze(1), attn).squeeze(1).clamp(0.0, 1.0) * frame_mask.squeeze(1)
 
-        h_enriched = self.variance.enrich(h_text, f0_mod, energy, text_mask)
-        h_frame = self.frame_proj(torch.matmul(h_enriched, attn)) * frame_mask
+        if forced_f0_frame is not None or energy_delta_frame is not None:
+            # Покадровое наложение F0 и энергии: т.к. pitch_emb/energy_emb имеют kernel_size=1,
+            # для константных значений это математически эквивалентно variance.enrich() до matmul(attn),
+            # а для гладких вокальных кривых (глайд, вибрато, питчбенды, динамика) даёт плавный покадровый контроль
+            # на уже обученных чекпоинтах v2 без переобучения.
+            def _align_frame_vec(vec: torch.Tensor) -> torch.Tensor:
+                v = vec.to(device=device, dtype=h_text.dtype)
+                if v.dim() == 1:
+                    v = v.unsqueeze(0).expand(b, -1)
+                elif v.shape[0] == 1 and b > 1:
+                    v = v.expand(b, -1)
+                t_in = v.shape[1]
+                if t_in < max_mel_len:
+                    pad_val = v[:, -1:] if t_in > 0 else torch.zeros((b, 1), device=device, dtype=h_text.dtype)
+                    v = torch.cat([v, pad_val.expand(b, max_mel_len - t_in)], dim=1)
+                elif t_in > max_mel_len:
+                    v = v[:, :max_mel_len]
+                return v
+
+            if forced_f0_frame is not None:
+                f0_f = _align_frame_vec(forced_f0_frame) + float(pitch_shift_semitones)
+                if pitch_deltas is not None:
+                    f0_f = f0_f + torch.bmm(pitch_deltas.to(device).unsqueeze(1), attn).squeeze(1)
+                if bf is not None:
+                    bf_f = torch.bmm(bf.unsqueeze(1), attn).squeeze(1).clamp(0.0, 1.0)
+                    f0_f = f0_f * (1.0 - bf_f)
+                if wl_f is not None:
+                    f0_f = f0_f * (1.0 - 0.90 * wl_f)
+                f0_f = f0_f * frame_mask.squeeze(1)
+            else:
+                f0_f = torch.bmm(f0_mod.unsqueeze(1), attn).squeeze(1) * frame_mask.squeeze(1)
+
+            en_f = torch.bmm((energy * text_mask.squeeze(1)).unsqueeze(1), attn).squeeze(1)
+            if energy_delta_frame is not None:
+                en_f = en_f + _align_frame_vec(energy_delta_frame)
+            en_f = en_f * frame_mask.squeeze(1)
+
+            h_text_f = torch.matmul(h_text * text_mask, attn)
+            h_enriched_f = (
+                h_text_f
+                + self.variance.pitch_emb(f0_f.unsqueeze(1))
+                + self.variance.energy_emb(en_f.unsqueeze(1))
+            ) * frame_mask
+            h_frame = self.frame_proj(h_enriched_f) * frame_mask
+        else:
+            h_enriched = self.variance.enrich(h_text, f0_mod, energy, text_mask)
+            h_frame = self.frame_proj(torch.matmul(h_enriched, attn)) * frame_mask
 
         cond_vec = torch.cat([timbre_vec, style_vec], dim=-1)
         mel = self.cfm.sample(
