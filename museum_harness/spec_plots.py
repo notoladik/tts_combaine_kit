@@ -200,8 +200,6 @@ def render_synth_diagnostics_figure(
         ax = fig.add_subplot(1, ncols, idx + 1)
         if kind in ("pred_mel", "wav_mel"):
             ax.imshow(arr, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-            if retro_bin is not None and 0 < retro_bin < arr.shape[0]:
-                ax.axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.8)
             ax.set_ylabel("Мел-каналы (0..80)")
             ax.set_xlabel("Кадры")
         elif kind == "attn":
@@ -238,8 +236,6 @@ def plot_mel_strip_figure(
     for idx, (label, mel) in enumerate(items):
         ax = fig.add_subplot(nrows, ncols, idx + 1)
         ax.imshow(mel, origin="lower", aspect="auto", cmap="magma", vmin=-11.5, vmax=2.0)
-        if retro_bin is not None and 0 < retro_bin < mel.shape[0]:
-            ax.axhline(retro_bin, color="#00ffcc", linestyle="--", linewidth=0.9)
         ax.set_title(label, fontsize=10)
     fig.tight_layout()
     return fig

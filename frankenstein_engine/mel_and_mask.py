@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-mel_and_mask.py — Канонический 80-канальный лог-мел (PyTorch 2.x clean) и функция потерь
-с архитектурным маскированием верхних частот (>7200 Гц) для узкополосного ретро-голоса Николая.
+mel_and_mask.py — Канонический 80-канальный лог-мел (PyTorch 2.x clean, Slaney 22050 Гц)
+и функция потерь L1 (с legacy-совместимостью поля bw_id для старых чекпоинтов v1/музея).
 """
 
 import math
@@ -65,7 +65,7 @@ class CanonicalMelExtractor(nn.Module):
         basis, centers = build_mel_basis(cfg.sample_rate, cfg.n_fft, cfg.n_mels, cfg.fmin, cfg.fmax)
         self.register_buffer("mel_basis", torch.from_numpy(basis))
         self.register_buffer("hann_win", torch.hann_window(cfg.win_length))
-        # Индекс мел-бина, начиная с которого частота превышает потолок Digalo Николая (7200 Гц)
+        # Legacy-атрибут для обратной совместимости старых чекпоинтов v1/музея (в v2 не используется)
         self.retro_cutoff_bin = int(np.searchsorted(centers, cfg.retro_cutoff_hz))
 
     def forward(self, wav: torch.Tensor) -> torch.Tensor:
@@ -89,8 +89,8 @@ class CanonicalMelExtractor(nn.Module):
 
 class BandwidthAwareMelLoss(nn.Module):
     """
-    Обнуляет ошибку в верхних мел-бинах (>7200 Гц) ТОЛЬКО для узкополосных сэмплов (bw_id == 0),
-    чтобы модель не выучивала пустую чёрную полку Николая и не свистела вокодером.
+    L1-лосс по мел-спектрограмме. По умолчанию все датасеты имеют bw_id == 1 (полный спектр 22050 Гц,
+    маска выключена). Ветка bw_id == 0 оставлена только ради обратной совместимости старых чекпоинтов v1/музея.
     """
 
     def __init__(self, n_mels: int = 80, retro_cutoff_bin: int = 64):

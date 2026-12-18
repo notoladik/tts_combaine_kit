@@ -197,7 +197,7 @@ def run_powershell_batch(items, out_dir: Path, voice_substr: str, rate: int = 0,
                     "text": stressed_txt,
                     "speaker_id": 1,
                     "prosody_id": 1,
-                    "bw_id": 0,
+                    "bw_id": 1,
                 }, ensure_ascii=False)
                 with mf_lock:
                     mf.write(line_json + "\n")
@@ -244,7 +244,7 @@ def run_balcon_batch(items, out_dir: Path, balcon_exe: str, voice_substr: str, d
                 "text": stressed_txt,
                 "speaker_id": 1,
                 "prosody_id": 1,
-                "bw_id": 0,
+                "bw_id": 1,
             }, ensure_ascii=False) + "\n")
             mf.flush()
 
