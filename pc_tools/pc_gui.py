@@ -502,6 +502,73 @@ def run_singing_synth(
     return str(wav_path), info
 
 
+def run_export_openutau_vb(
+    base_dir_str: str,
+    model_path: str,
+    vb_name: str,
+    speaker_id: int,
+    speaker_weights_str: str,
+    base_midi: float,
+    n_steps: int,
+    cfg_scale: float,
+    sway_coef: float,
+    vocoder_ckpt_str: str,
+    use_nsf_f0: bool,
+):
+    mp = (model_path or "").strip()
+    if not mp or not Path(mp).is_file():
+        raise gr.Error("Выберите чекпоинт Frankenstein v2 (.pt) для экспорта!")
+
+    from frankenstein_v2.export_openutau_ds import export_openutau_voicebank, _parse_speaker_weights
+
+    voc_p: Optional[Path] = None
+    vc = (vocoder_ckpt_str or "").strip()
+    if vc and Path(vc).is_file():
+        voc_p = Path(vc)
+    else:
+        # Автопоиск лучшего обученного вокодера (предпочтительно Vocos или NSF-HiFiGAN)
+        cands = [Path(x) for x in fast_scan_vocoders(base_dir_str) if x and Path(x).is_file()]
+        for pref in ("vocos", "nsf_hifigan", "hifigan"):
+            hit = next((p for p in cands if pref in str(p).lower()), None)
+            if hit is not None:
+                voc_p = hit
+                break
+        if voc_p is None and cands:
+            voc_p = cands[0]
+
+    name_clean = re.sub(r"[^A-Za-zА-Яа-яЁё0-9_\-\s]", "", (vb_name or "").strip()).strip() or "FrankensteinV2_RU"
+    out_root = ROOT_DIR / "eval_outputs" / "openutau_voicebanks"
+    try:
+        res = export_openutau_voicebank(
+            ckpt_path=Path(mp),
+            out_dir=out_root,
+            voicebank_name=name_clean,
+            speaker_id=int(speaker_id),
+            speaker_weights=_parse_speaker_weights(speaker_weights_str),
+            base_midi=float(base_midi),
+            n_steps=int(n_steps),
+            cfg_scale=float(cfg_scale),
+            sway_coef=float(sway_coef),
+            vocoder_ckpt=voc_p,
+            use_external_f0_for_nsf=bool(use_nsf_f0),
+        )
+    except Exception as exc:
+        raise gr.Error(str(exc)) from exc
+
+    voc_note = (
+        f"встроен `{res['vocoder_arch']}` (dsvocoder/model.onnx)"
+        if res["has_bundled_vocoder"]
+        else "не найден (укажите чекпоинт вокодера во вкладке 1)"
+    )
+    return (
+        f"Войсбанк OpenUtau готов: {res['voicebank_dir']}\n"
+        f"Фонем: {res['phonemes_count']} | LoRA вплавлено: {res['merged_lora_layers']} | "
+        f"Опорная нота: MIDI {res['base_midi']:.1f} ({res['base_f0_hz']:.1f} Гц)\n"
+        f"Вокодер: {voc_note}\n"
+        f"Скопируйте папку `{res['voicebank_name']}` в OpenUtau/Singers/ и выберите фонем. DIFFS (DiffSingerPhonemizer)."
+    )
+
+
 def run_vocoder_benchmark(base_dir_str: str, modes_selected: List[str], vocoder_source: str, device_choice: str):
     if not modes_selected:
         raise gr.Error("Выберите хотя бы один вокодер для замера!")
@@ -910,6 +977,34 @@ def build_app() -> gr.Blocks:
                 sing_audio_out = gr.Audio(label="Вокал (WAV)", type="filepath")
                 sing_info_out = gr.Textbox(label="Информация о партии", lines=4, interactive=False)
 
+                with gr.Accordion("Экспорт в OpenUtau (нативный DiffSinger ONNX-войсбанк)", open=False):
+                    gr.Markdown(
+                        "Упаковывает нативную модель **Frankenstein v2** (без ручной разметки датасета!) и вокодер "
+                        "в папку войсбанка OpenUtau (`acoustic.onnx` + `dsvocoder/model.onnx` + `dsconfig.yaml` + `dsdict.yaml`). "
+                        "Для экспорта требуется `pip install onnx`."
+                    )
+                    with gr.Row():
+                        ou_name_in = gr.Textbox(label="Имя войсбанка в OpenUtau", value="FrankensteinV2_RU")
+                        ou_base_midi_in = gr.Slider(
+                            label="Опорная MIDI-нота голоса (муж. ~48..52, жен. ~57..60)",
+                            minimum=36.0,
+                            maximum=72.0,
+                            step=1.0,
+                            value=57.0,
+                        )
+                        ou_steps_in = gr.Slider(label="Шаги OT-CFM в ONNX (6..12 быстро)", minimum=4, maximum=20, step=2, value=8)
+                    with gr.Row():
+                        ou_weights_in = gr.Textbox(
+                            label="Опциональный микс слотов (пусто = взять speaker_id выше)",
+                            placeholder="например 0:0.6, 3:0.4",
+                        )
+                        ou_nsf_f0_in = gr.Checkbox(
+                            label="Для NSF-HiFiGAN: подавать F0 из OpenUtau в гармонический источник",
+                            value=False,
+                        )
+                    ou_export_btn = gr.Button("Экспортировать войсбанк для OpenUtau", variant="secondary")
+                    ou_export_out = gr.Textbox(label="Статус экспорта OpenUtau", lines=4, interactive=False)
+
             with gr.Tab("3. Бенчмарк вокодеров (CPU / GPU)"):
                 gr.Markdown("Быстрый замер скорости декодирования 3-секундного мела на твоём процессоре или видеокарте.")
                 bench_modes_in = gr.CheckboxGroup(
@@ -1043,6 +1138,16 @@ def build_app() -> gr.Blocks:
                 sing_voc_in, voc_src_in, device_in,
             ],
             outputs=[sing_audio_out, sing_info_out],
+        )
+
+        ou_export_btn.click(
+            run_export_openutau_vb,
+            inputs=[
+                base_dir_in, sing_model_dd, ou_name_in, sing_spk_in, ou_weights_in,
+                ou_base_midi_in, ou_steps_in, sing_cfg_in, sing_sway_in,
+                voc_src_in, ou_nsf_f0_in,
+            ],
+            outputs=[ou_export_out],
         )
 
         bench_btn.click(
