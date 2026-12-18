@@ -78,9 +78,57 @@ AVAILABLE_ENGINES = [
 ]
 
 
-def _run(cmd, cwd=None):
+def _run(cmd, cwd=None, env=None):
     print(f"[CMD] {' '.join(str(x) for x in cmd)}")
-    subprocess.run([str(x) for x in cmd], cwd=str(cwd) if cwd else None, check=True)
+    subprocess.run([str(x) for x in cmd], cwd=str(cwd) if cwd else None, env=env, check=True)
+
+
+def _pick_free_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _dist_env() -> dict:
+    env = dict(os.environ)
+    env["MASTER_ADDR"] = "127.0.0.1"
+    env["MASTER_PORT"] = str(_pick_free_port())
+    return env
+
+
+def _patch_repo_symbols(sym_file: Path, filelists: list[Path] | None = None) -> int:
+    """Обновляет `symbols.py` внешнего репо под наш IPA/русский алфавит + все символы из filelists."""
+    ordered: list[str] = ["_"]
+    seen: set[str] = {"_"}
+
+    def _add(ch: str):
+        if len(ch) == 1 and ch not in seen and ch not in ("\r", "\n"):
+            seen.add(ch)
+            ordered.append(ch)
+
+    for s in VOCAB_SYMBOLS:
+        _add(s)
+    _add(" ")
+    for fl in (filelists or []):
+        if fl and fl.is_file():
+            for line in fl.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("|")
+                txt = parts[-1] if len(parts) >= 2 else line
+                for ch in txt:
+                    _add(ch)
+
+    space_idx = ordered.index(" ") if " " in ordered else 0
+    if sym_file.parent.exists():
+        sym_file.write_text(
+            f"_pad = '_'\n"
+            f"symbols = {ordered!r}\n"
+            f"SPACE_ID = {space_idx}\n",
+            encoding="utf-8",
+        )
+    return len(ordered)
 
 
 def _sanitize_name(raw: str, default: str = "") -> str:
@@ -195,10 +243,25 @@ def _download_if_needed(src: str, drive_dir: Path, default_name: str) -> str:
     return str(resolve_remote_or_local_file(src, cache_dir, default_name, drive_dir=drive_dir))
 
 
+def _resolve_ema_decay(args, default_val: float) -> float:
+    val = float(getattr(args, "ema_decay", -1.0))
+    return val if val >= 0.0 else float(default_val)
+
+
+def _resolve_acoustic_sched(args, default_val: str = "plateau") -> str:
+    raw = str(getattr(args, "lr_scheduler", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return default_val
+    if raw == "exp":
+        return "plateau"
+    return raw
+
+
 def run_frankenstein(args):
     custom_m = _sanitize_name(args.model_name, "")
     m_name = custom_m or "frankenstein_base"
     ckpt_dir = (Path(args.drive_dir) / "checkpoints" / custom_m) if custom_m else (Path(args.drive_dir) / "checkpoints")
+    sched_arg = _resolve_acoustic_sched(args, "auto")
     cmd = [
         sys.executable, "-m", "frankenstein_engine.train",
         "--data-root", args.data_root,
@@ -206,8 +269,17 @@ def run_frankenstein(args):
         "--model-name", m_name,
         "--batch-size", str(args.batch_size),
         "--lr", str(args.lr),
+        "--lr-scheduler", sched_arg,
+        "--lr-warmup-steps", str(args.lr_warmup_steps),
+        "--lr-patience", str(args.lr_patience),
+        "--lr-factor", str(args.lr_factor),
+        "--min-lr", str(args.min_lr),
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--overfit-gap-pct", str(args.overfit_gap_pct),
+        "--ema-decay", str(_resolve_ema_decay(args, 0.0)),
         "--start-from", args.start_from,
         "--max-steps", str(args.max_steps),
+        "--max-epochs", str(args.max_epochs),
         "--nikolai-warmup-steps", str(args.warmup_steps),
         "--warmup-speaker-id", str(args.warmup_speaker_id),
         "--flow-start-step", str(args.flow_start_step),
@@ -230,6 +302,7 @@ def run_frankenstein_finetune(args):
     target_sid = str(args.target_speaker_id).strip() or "auto"
     init_from = str(args.init_from).strip() or "auto"
     m_name = args.model_name.strip() or "auto"
+    sched_arg = _resolve_acoustic_sched(args, "plateau")
     cmd = [
         sys.executable, "-m", "frankenstein_engine.finetune_new_voice",
         "--base-ckpt", base_ckpt,
@@ -241,10 +314,19 @@ def run_frankenstein_finetune(args):
         "--target-speaker-id", target_sid,
         "--init-from", init_from,
         "--steps", str(args.max_steps),
+        "--max-epochs", str(args.max_epochs),
         "--save-every", str(min(args.save_every, 500)),
         "--eval-every", str(min(args.eval_every, 500)),
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(min(args.lr, 1e-4)),
+        "--lr-scheduler", sched_arg,
+        "--lr-warmup-steps", str(args.lr_warmup_steps),
+        "--lr-patience", str(args.lr_patience),
+        "--lr-factor", str(args.lr_factor),
+        "--min-lr", str(args.min_lr),
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--overfit-gap-pct", str(args.overfit_gap_pct),
+        "--ema-decay", str(_resolve_ema_decay(args, 0.0)),
         "--start-from", args.start_from,
     ]
     _run(cmd)
@@ -277,6 +359,12 @@ def run_frankenstein_v2(args, finetune: bool = False):
             except Exception:
                 target_sid = 5
 
+    sched_arg = _resolve_acoustic_sched(args, "plateau")
+    v2_warmup = (
+        int(args.lr_warmup_steps)
+        if int(getattr(args, "lr_warmup_steps", -1)) >= 0
+        else (min(args.warmup_steps, 500) if is_ft else min(args.warmup_steps, 1000))
+    )
     cmd = [
         sys.executable, "-m", "frankenstein_v2.train_v2",
         "--data-root", str(ds_root),
@@ -284,10 +372,18 @@ def run_frankenstein_v2(args, finetune: bool = False):
         "--audio-profile", str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel"),
         "--model-name", m_name,
         "--batch-size", str(min(args.batch_size, 16)),
-        "--lr", str(min(args.lr, 1e-4) if is_ft else args.lr),
+        "--lr", str(min(args.lr, 2e-4) if is_ft else args.lr),
+        "--lr-scheduler", sched_arg,
+        "--lr-patience", str(args.lr_patience),
+        "--lr-factor", str(args.lr_factor),
+        "--min-lr", str(args.min_lr),
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--overfit-gap-pct", str(args.overfit_gap_pct),
+        "--ema-decay", str(_resolve_ema_decay(args, 0.999)),
         "--start-from", args.start_from,
         "--max-steps", str(args.max_steps),
-        "--warmup-steps", str(min(args.warmup_steps, 500) if is_ft else args.warmup_steps),
+        "--max-epochs", str(args.max_epochs),
+        "--warmup-steps", str(v2_warmup),
         "--save-every", str(min(args.save_every, 500) if is_ft else args.save_every),
         "--eval-every", str(min(args.eval_every, 500) if is_ft else args.eval_every),
     ]
@@ -315,6 +411,9 @@ def run_coqui(arch: str, args):
 
     cfg = build_coqui_config(arch, str(ds_root), str(arch_dir.parent))
     cfg["output_path"] = str(arch_dir)
+    if arch == "overflow":
+        cfg["mel_statistics_parameter_path"] = str(arch_dir / "mel_statistics.pt")
+        cfg["force_generate_statistics"] = False
     if args.finetune:
         cfg["lr"] = min(float(cfg.get("lr", args.lr)), 1e-4)
     cfg["batch_size"] = args.batch_size
@@ -420,23 +519,29 @@ def run_legacy(repo_key: str, args):
 
     spk_map = {"0": "spk0", "1": "spk1", "spk0": "spk0", "spk1": "spk1", "denis": "spk0", "nikolai": "spk1"}
     spk_tag = spk_map.get(str(args.legacy_speaker).strip(), "spk0")
+    multi_fls = [cfg_out / "train_multispeaker_ipa.txt", cfg_out / "val_multispeaker_ipa.txt"]
     if repo_key == "vits_orig":
-        _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
+        _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
+        _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "glow_tts":
-        _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
+        _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
+        _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "tacotron2_nvidia":
-        # Патчим английский ARPAbet-словарь NVIDIA/tacotron2 под наш канонический IPA-алфавит (140 символов)
-        sym_file = repo_dir / "text" / "symbols.py"
-        if sym_file.exists():
-            chars_only = [s for s in VOCAB_SYMBOLS if len(s) == 1]
-            sym_file.write_text(
-                f"symbols = {chars_only!r}\n",
-                encoding="utf-8",
-            )
+        try:
+            import unidecode  # noqa: F401
+            import inflect  # noqa: F401
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "Unidecode", "inflect"], check=False)
+        # Патчим английский ARPAbet-словарь NVIDIA/tacotron2 под наш канонический IPA-алфавит
+        _patch_repo_symbols(
+            repo_dir / "text" / "symbols.py",
+            [cfg_out / f"train_single_{spk_tag}.txt", cfg_out / f"val_single_{spk_tag}.txt"],
+        )
         hparams = (
             f"training_files={cfg_out / f'train_single_{spk_tag}.txt'},"
             f"validation_files={cfg_out / f'val_single_{spk_tag}.txt'},"
             f"text_cleaners=['basic_cleaners'],"
+            f"mel_fmax=11025.0,"
             f"batch_size={min(args.batch_size, 16)},iters_per_checkpoint={args.save_every}"
         )
         _run([
@@ -498,16 +603,42 @@ def run_legacy(repo_key: str, args):
         (run_out / "transcript.csv").write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
         print(f"[DC-TTS] Репо пропатчено в {repo_dir}, transcript.csv готов в {run_out / 'transcript.csv'}.")
     elif repo_key == "vits2":
+        _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
+        cfg_data["train"]["fp16_run"] = False
+        cfg_data["data"]["use_mel_posterior_encoder"] = True
+        cfg_data["model"]["use_mel_posterior_encoder"] = True
+        cfg_data["model"]["use_transformer_flows"] = True
+        cfg_data["model"]["transformer_flow_type"] = "pre_conv"
         cfg_data["model"]["use_spk_conditioned_encoder"] = True
         cfg_data["model"]["use_noise_scaled_mas"] = True
+        cfg_data["model"]["use_duration_discriminator"] = True
+        cfg_data["model"]["use_spectral_norm"] = False
+        cfg_data["model"]["use_sdp"] = False
         local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir)
+        _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "grad_tts":
         grad_sub = (repo_dir / "Grad-TTS") if (repo_dir / "Grad-TTS").exists() else repo_dir
         tr_p = run_out / "train_grad.txt"
         va_p = run_out / "val_grad.txt"
-        tr_p.write_text((cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
-        va_p.write_text((cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        # Grad-TTS TextMelSpeakerDataset ожидает порядок колонок `filepath|text|speaker_id` (не `wav|sid|text`!)
+        for src_name, dst_p in (("train_multispeaker_ipa.txt", tr_p), ("val_multispeaker_ipa.txt", va_p)):
+            grad_lines = []
+            for raw_l in (cfg_out / src_name).read_text(encoding="utf-8").splitlines():
+                parts = raw_l.split("|")
+                if len(parts) >= 3:
+                    grad_lines.append(f"{parts[0]}|{parts[2]}|{parts[1]}")
+            dst_p.write_text("\n".join(grad_lines) + "\n", encoding="utf-8")
+        _patch_repo_symbols(grad_sub / "text" / "symbols.py", multi_fls)
+        # Отключаем английский cmudict/english_cleaners в data.py, чтобы русские IPA-символы не резались unidecode
+        data_py = grad_sub / "data.py"
+        if data_py.exists():
+            dtxt = data_py.read_text(encoding="utf-8", errors="ignore")
+            if "dictionary=self.cmudict" in dtxt:
+                dtxt = dtxt.replace(
+                    "text_to_sequence(text, dictionary=self.cmudict)",
+                    "text_to_sequence(text, cleaner_names=['basic_cleaners'], dictionary=None)",
+                )
+                data_py.write_text(dtxt, encoding="utf-8")
         params_py = grad_sub / "params.py"
         if params_py.exists():
             ptxt = params_py.read_text(encoding="utf-8", errors="ignore")
@@ -517,6 +648,7 @@ def run_legacy(repo_key: str, args):
             ptxt = _re.sub(r"log_dir\s*=.*", f"log_dir = r'{run_out}'", ptxt)
             ptxt = _re.sub(r"batch_size\s*=.*", f"batch_size = {min(args.batch_size, 16)}", ptxt)
             ptxt = _re.sub(r"n_spks\s*=.*", "n_spks = 64", ptxt)
+            ptxt = _re.sub(r"f_max\s*=.*", "f_max = 11025", ptxt)
             params_py.write_text(ptxt, encoding="utf-8")
         entry = "train_multi_speaker.py" if (grad_sub / "train_multi_speaker.py").exists() else "train.py"
         _run([sys.executable, entry], cwd=grad_sub)
@@ -538,8 +670,66 @@ def run_legacy(repo_key: str, args):
         _run([sys.executable, "train_first.py", "--config_path", str(st_yaml)], cwd=repo_dir)
     elif repo_key == "forward_tacotron":
         if (repo_dir / "preprocess.py").exists() and (repo_dir / "train_forward.py").exists():
-            _run([sys.executable, "preprocess.py", "--path", str(ds_root)], cwd=repo_dir)
-            _run([sys.executable, "train_forward.py"], cwd=repo_dir)
+            _ensure_espeak_ng()
+            subprocess.run([
+                sys.executable, "-m", "pip", "install", "-q",
+                "PyYAML", "tabulate", "phonemizer", "Unidecode", "inflect", "resemblyzer", "pyworld",
+            ], check=False)
+            # Генерируем LJSpeech-совместимый metadata.csv в ds_root, если его ещё нет
+            ft_meta = ds_root / "metadata.csv"
+            m_lines = []
+            for mf_n in ("train_manifest.jsonl", "val_manifest.jsonl"):
+                mfp = ds_root / mf_n
+                if mfp.is_file():
+                    for ln in mfp.read_text(encoding="utf-8").splitlines():
+                        if not ln.strip():
+                            continue
+                        r = json.loads(ln)
+                        fid = Path(r["wav"]).stem
+                        spk_n = str(r.get("speaker_name") or f"spk{r.get('speaker_id', 0)}").replace("|", "_")
+                        txt_c = str(r.get("text", "")).replace("+", "").replace("|", " ").strip()
+                        m_lines.append(f"{fid}|{spk_n}|{txt_c}")
+            if not ft_meta.exists() and m_lines:
+                ft_meta.write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+            # Готовим конфиг с путём вывода на Drive и отключённым VAD-триммингом (аудио уже нормализовано)
+            cfg_tpl = repo_dir / "configs" / "singlespeaker.yaml"
+            if not cfg_tpl.is_file():
+                cands = sorted((repo_dir / "configs").glob("*.yaml")) if (repo_dir / "configs").is_dir() else []
+                cfg_tpl = cands[0] if cands else cfg_tpl
+            ft_cfg_p = run_out / "ft_config.yaml"
+            if cfg_tpl.is_file():
+                try:
+                    import yaml
+                    ydata = yaml.safe_load(cfg_tpl.read_text(encoding="utf-8"))
+                    ydata["data_path"] = str(run_out / "ft_data")
+                    if isinstance(ydata.get("dsp"), dict):
+                        ydata["dsp"]["sample_rate"] = 22050
+                        ydata["dsp"]["n_fft"] = 1024
+                        ydata["dsp"]["hop_length"] = 256
+                        ydata["dsp"]["win_length"] = 1024
+                        ydata["dsp"]["num_mels"] = 80
+                        ydata["dsp"]["fmin"] = 0
+                        ydata["dsp"]["fmax"] = 11025
+                        ydata["dsp"]["trim_long_silences"] = False
+                        ydata["dsp"]["trim_start_end_silence"] = False
+                    if isinstance(ydata.get("preprocessing"), dict):
+                        ydata["preprocessing"]["metafile_format"] = "ljspeech"
+                        ydata["preprocessing"]["language"] = "ru"
+                        ydata["preprocessing"]["cleaner_name"] = "no_cleaners"
+                        if m_lines:
+                            ydata["preprocessing"]["n_val"] = min(50, max(2, len(m_lines) // 10))
+                    ft_cfg_p.write_text(yaml.safe_dump(ydata, allow_unicode=True, sort_keys=False), encoding="utf-8")
+                except Exception:
+                    ft_cfg_p = cfg_tpl
+            cfg_flags = ["--config", str(ft_cfg_p)] if ft_cfg_p.is_file() else []
+            if not (run_out / "ft_data" / "train_dataset.pkl").is_file():
+                _run([sys.executable, "preprocess.py", "--path", str(ds_root), *cfg_flags], cwd=repo_dir)
+            alg_dir = run_out / "ft_data" / "alg"
+            has_alg = alg_dir.is_dir() and any(alg_dir.iterdir())
+            if not has_alg and (repo_dir / "train_tacotron.py").exists():
+                print("[legacy:forward_tacotron] Шаг 1/2: обучаем Tacotron-выравниватель для извлечения длительностей (alg/)...")
+                _run([sys.executable, "train_tacotron.py", *cfg_flags], cwd=repo_dir)
+            _run([sys.executable, "train_forward.py", *cfg_flags], cwd=repo_dir)
         else:
             print(f"[INFO] Репо {repo_key} склонировано и пропатчено в {repo_dir}.")
     else:
@@ -554,6 +744,9 @@ def run_museum_acoustic(arch: str, args):
     run_out, m_name = _resolve_engine_run_dir(drive_dir, base_folder, args)
     base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
     if arch == "vits":
+        vits_sched = str(getattr(args, "lr_scheduler", "auto") or "auto").strip().lower()
+        if vits_sched == "auto":
+            vits_sched = "plateau"
         cmd = [
             sys.executable, "-m", "museum_engines.vits_e2e",
             "--data-root", str(ds_root),
@@ -561,8 +754,18 @@ def run_museum_acoustic(arch: str, args):
             "--model-name", m_name,
             "--batch-size", str(min(args.batch_size, 16)),
             "--lr", str(args.lr),
+            "--lr-scheduler", vits_sched,
+            "--lr-warmup-steps", str(args.lr_warmup_steps),
+            "--lr-patience", str(args.lr_patience),
+            "--lr-factor", str(args.lr_factor),
+            "--lr-gamma", str(args.lr_gamma),
+            "--min-lr", str(args.min_lr),
+            "--early-stop-patience", str(args.early_stop_patience),
+            "--overfit-gap-pct", str(args.overfit_gap_pct),
+            "--ema-decay", str(_resolve_ema_decay(args, 0.0)),
             "--start-from", args.start_from,
             "--max-steps", str(args.max_steps),
+            "--max-epochs", str(args.max_epochs),
             "--save-every", str(args.save_every),
             "--eval-every", str(args.eval_every),
         ]
@@ -572,6 +775,7 @@ def run_museum_acoustic(arch: str, args):
             cmd.append("--finetune")
         _run(cmd)
         return
+    sched_arg = _resolve_acoustic_sched(args, "auto")
     cmd = [
         sys.executable, "-m", "museum_engines.train_acoustic",
         "--arch", arch,
@@ -580,8 +784,17 @@ def run_museum_acoustic(arch: str, args):
         "--model-name", m_name,
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(args.lr),
+        "--lr-scheduler", sched_arg,
+        "--lr-warmup-steps", str(args.lr_warmup_steps),
+        "--lr-patience", str(args.lr_patience),
+        "--lr-factor", str(args.lr_factor),
+        "--min-lr", str(args.min_lr),
+        "--early-stop-patience", str(args.early_stop_patience),
+        "--overfit-gap-pct", str(args.overfit_gap_pct),
+        "--ema-decay", str(_resolve_ema_decay(args, 0.0)),
         "--start-from", args.start_from,
         "--max-steps", str(args.max_steps),
+        "--max-epochs", str(args.max_epochs),
         "--warmup-steps", str(args.warmup_steps),
         "--warmup-speaker-id", str(args.warmup_speaker_id),
         "--save-every", str(args.save_every),
@@ -606,6 +819,9 @@ def run_vocoder_train(arch: str, args):
     base_src = _resolve_base_for_engine(drive_dir, base_folder, args, (".pt",))
     onnx_name = f"{m_name}.onnx" if (m_name != base_folder) else f"{arch}_22k.onnx"
     onnx_out = drive_dir / "vocoders" / onnx_name
+    raw_sched = str(getattr(args, "lr_scheduler", "auto") or "auto").strip().lower()
+    voc_sched = raw_sched if raw_sched in ("exp", "cosine", "constant") else "exp"
+    voc_min_lr = float(args.min_lr) if float(args.min_lr) > 0.0 else 1e-5
     cmd = [
         sys.executable, "-m", "museum_engines.train_vocoders",
         "--arch", arch,
@@ -616,7 +832,12 @@ def run_vocoder_train(arch: str, args):
         "--start-from", args.start_from,
         "--batch-size", str(min(args.batch_size, 16)),
         "--lr", str(args.lr),
+        "--lr-scheduler", voc_sched,
+        "--lr-gamma", str(args.lr_gamma),
+        "--min-lr", str(voc_min_lr),
+        "--ema-decay", str(_resolve_ema_decay(args, 0.999)),
         "--max-steps", str(args.max_steps),
+        "--max-epochs", str(args.max_epochs),
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
     ]
@@ -699,13 +920,19 @@ def run_modern_standalone(target: str, args):
     elif target == "matcha_tts":
         subprocess.run([
             sys.executable, "-m", "pip", "install", "-q",
-            "cython", "hydra-core", "lightning", "conformer", "diffusers",
-            "einops", "gdown", "phonemizer", "Unidecode", "inflect", "rootutils",
+            "cython", "hydra-core", "hydra-colorlog", "lightning", "torchmetrics",
+            "conformer", "diffusers", "einops", "gdown", "wget", "rich", "seaborn",
+            "tensorboard", "phonemizer", "Unidecode", "inflect", "rootutils",
         ], check=False)
         try:
             _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", str(repo_dir)])
         except Exception:
             _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)])
+        # Повторно проверяем monotonic_align (на случай, если Cython не собрался на Python 3.13)
+        patch_repo_dir(repo_dir)
+        matcha_fls = [cfg_out / "train_multispeaker_ipa.txt", cfg_out / "val_multispeaker_ipa.txt"]
+        n_matcha_vocab = _patch_repo_symbols(repo_dir / "matcha" / "text" / "symbols.py", matcha_fls)
+
         import numpy as np
         mel_files = list((ds_root / "wavs").glob("*.mel.npy"))[:200]
         if mel_files:
@@ -727,6 +954,7 @@ def run_modern_standalone(target: str, args):
             "pin_memory": True,
             "cleaners": [],
             "add_blank": True,
+            "load_durations": False,
             "n_spks": 64,
             "n_fft": 1024,
             "n_feats": 80,
@@ -742,6 +970,8 @@ def run_modern_standalone(target: str, args):
         cmd_m = [
             sys.executable, "matcha/train.py",
             "data=frankenstein_ru",
+            f"run_name={m_name}",
+            f"model.n_vocab={n_matcha_vocab + 1}",
             f"trainer.max_steps={args.max_steps}",
             f"paths.output_dir={run_out}",
         ]
@@ -764,9 +994,23 @@ def main():
     ap.add_argument("--scale-lr-by-batch", action="store_true")
     ap.add_argument("--lr-decay", action="store_true")
     ap.add_argument("--lr-decay-horizon", type=int, default=80000)
+    ap.add_argument("--lr-scheduler", default="auto", choices=["auto", "plateau", "cosine", "exp", "constant"],
+                    help="Планировщик LR: plateau (умный по val), cosine, exp (вокодеры), constant или auto")
+    ap.add_argument("--lr-warmup-steps", type=int, default=-1, help="Разогрев LR в шагах (-1 = авто, 0 = выкл)")
+    ap.add_argument("--lr-patience", type=int, default=2, help="Сколько валидаций без рекорда ждать до сброса LR")
+    ap.add_argument("--lr-factor", type=float, default=0.5, help="Множитель снижения LR при плато")
+    ap.add_argument("--lr-gamma", type=float, default=0.999, help="Коэффициент ExponentialLR на эпоху (для вокодеров)")
+    ap.add_argument("--min-lr", type=float, default=0.0, help="Нижний предел LR (0 = авто)")
+    ap.add_argument("--early-stop-patience", type=int, default=6,
+                    help="Автоостановка по главному акустическому val-лоссу после N проверок без рекорда (0 = выкл)")
+    ap.add_argument("--overfit-gap-pct", type=float, default=15.0, help="Порог предупреждения о росте val от рекорда (%%)")
+    ap.add_argument("--ema-decay", type=float, default=-1.0,
+                    help="EMA-веса (-1 = авто: 0.999 для v2 и вокодеров, 0 для остальных; 0 = выкл)")
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
     ap.add_argument("--prepare-only", action="store_true", help="Только подготовить конфиги/репозитории без старта обучения")
     ap.add_argument("--max-steps", type=int, default=80000)
+    ap.add_argument("--max-epochs", type=float, default=0.0,
+                    help="Целевое число эпох (>0 переопределяет --max-steps / --steps)")
     ap.add_argument("--warmup-steps", type=int, default=2000)
     ap.add_argument("--warmup-speaker-id", type=int, default=1)
     ap.add_argument("--flow-start-step", type=int, default=3000)

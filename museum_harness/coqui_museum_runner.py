@@ -158,10 +158,11 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> di
     base = dict(MUSEUM_MODELS[arch_key])
     chars, speakers = _collect_dataset_chars_and_speakers(dataset_root)
     multi = len(speakers) != 1
-    return {
+    out_dir = Path(output_root) / arch_key
+    cfg = {
         **base,
         "run_name": f"museum_{arch_key}",
-        "output_path": str(Path(output_root) / arch_key),
+        "output_path": str(out_dir),
         "audio": CANONICAL_AUDIO_CFG,
         "use_phonemes": False,
         "characters": {
@@ -185,6 +186,10 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str) -> di
             "meta_file_train": "metadata_coqui.csv",
         }],
     }
+    if arch_key == "overflow":
+        cfg["mel_statistics_parameter_path"] = str(out_dir / "mel_statistics.pt")
+        cfg["force_generate_statistics"] = False
+    return cfg
 
 
 def main():

@@ -2,12 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 train_vocoders.py — Единый тренер для своих PyTorch 2.x вокодеров
-(`vocos`, `hifigan_v1`, `hifigan_v2`, `melgan`, `pwg`) на одном каноническом формате (22050 Гц, 80 мел)
-с автоподхватом, сохранением `best_val.pt`, TensorBoard-аудио и автоэкспортом в `.onnx`!
+(`vocos`, `hifigan_v1`, `hifigan_v2`, `nsf_hifigan`, `melgan`, `pwg`, `istftnet`, `waveglow`)
+на одном каноническом формате (22050 Гц, 80 мел) с автоподхватом,
+подсчётом эпох (`--max-epochs`), плавным `ExponentialLR` (`0.999` на эпоху),
+EMA-весами генератора (`0.999`), валидацией по `val/mel_l1` + `val/stft` (БЕЗ early stopping по GAN-лоссу),
+TensorBoard-аудио и автоэкспортом EMA-генератора в `.onnx`!
 """
 
 import argparse
+import contextlib
 from pathlib import Path
+from typing import Dict, Optional
 
 import numpy as np
 import torch
@@ -17,6 +22,14 @@ from torch.utils.data import DataLoader
 from frankenstein_engine.config import FrankensteinConfig
 from frankenstein_engine.mel_and_mask import CanonicalMelExtractor
 from museum_harness.spec_plots import save_vocoder_mel_preview
+from museum_harness.train_utils import (
+    ModelEMA,
+    SmartLRScheduler,
+    compute_batches_per_epoch,
+    format_step_epoch,
+    resolve_max_steps,
+    step_to_epoch,
+)
 from museum_engines.common_vocoder_losses import (
     WavMelSegmentDataset,
     MultiResolutionSTFTLoss,
@@ -55,7 +68,13 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--segment-frames", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--lr-scheduler", default="exp", choices=["exp", "cosine", "constant"],
+                    help="Планировщик LR для вокодеров (exp = плавный ExponentialLR 0.999 на эпоху)")
+    ap.add_argument("--lr-gamma", type=float, default=0.999, help="Коэффициент ExponentialLR на эпоху (по умолчанию 0.999)")
+    ap.add_argument("--min-lr", type=float, default=1e-5, help="Нижний предел LR для вокодера")
+    ap.add_argument("--ema-decay", type=float, default=0.999, help="Коэффициент EMA для генератора (0 = выкл; 0.999 стандарт)")
     ap.add_argument("--max-steps", type=int, default=50000)
+    ap.add_argument("--max-epochs", type=float, default=0.0, help="Целевое число эпох (>0 переопределяет --max-steps)")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
@@ -95,17 +114,26 @@ def main():
 
     step = 0
     best_val = float("inf")
+    resume_ema_state: Optional[Dict] = None
+    resume_sched_state: Optional[Dict] = None
     latest_p = out_dir / "latest.pt"
     resume_p = (out_dir / "best_val.pt") if args.start_from == "best_val" else latest_p
     if args.start_from != "fresh" and resume_p.exists():
         ck = torch.load(str(resume_p), map_location=device, weights_only=False)
         gen.load_state_dict(ck["gen"])
-        mpd.load_state_dict(ck["mpd"])
-        msd.load_state_dict(ck["msd"])
-        opt_g.load_state_dict(ck["opt_g"])
-        opt_d.load_state_dict(ck["opt_d"])
+        if "mpd" in ck:
+            mpd.load_state_dict(ck["mpd"])
+        if "msd" in ck:
+            msd.load_state_dict(ck["msd"])
+        if "opt_g" in ck:
+            opt_g.load_state_dict(ck["opt_g"])
+        if "opt_d" in ck:
+            opt_d.load_state_dict(ck["opt_d"])
         step = int(ck.get("step", 0))
-        best_val = float(ck.get("best_val", float("inf")))
+        if ck.get("best_val_metric") == "val/mel_l1" and "best_val" in ck:
+            best_val = float(ck["best_val"])
+        resume_ema_state = ck.get("ema")
+        resume_sched_state = ck.get("lr_scheduler")
         print(f"[Вокодер {args.arch}] Продолжаем с шага {step} из {resume_p}")
     elif args.base_ckpt.strip():
         from frankenstein_engine.vocoder_bridge import resolve_remote_or_local_file
@@ -128,101 +156,198 @@ def main():
                     pass
         print(f"[Вокодер {args.arch} WARM-START] Загружено {loaded_g}/{len(cur_g)} слоёв из {base_p} (lr={eff_lr:.2e})")
 
-    loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, drop_last=len(train_ds) >= args.batch_size)
+    drop_last = len(train_ds) >= args.batch_size
+    batches_per_epoch = compute_batches_per_epoch(len(train_ds), args.batch_size, drop_last=drop_last)
+    max_steps, target_epochs = resolve_max_steps(args.max_steps, args.max_epochs, batches_per_epoch, label=f"vocoder:{args.arch}")
 
-    while step < args.max_steps:
-        for wav_real, mel_in in loader:
-            if step >= args.max_steps:
-                break
-            wav_real = wav_real.to(device)
-            mel_in = mel_in.to(device)
+    lr_sched = SmartLRScheduler(
+        base_lr=eff_lr,
+        mode=args.lr_scheduler,
+        max_steps=max_steps,
+        batches_per_epoch=batches_per_epoch,
+        warmup_steps=0,
+        min_lr=args.min_lr,
+        gamma=args.lr_gamma,
+    )
+    lr_sched.load_state_dict(resume_sched_state)
 
-            # 1. Шаг дискриминаторов (после 1000 шагов прогрева или сразу для GAN)
-            gen.train(); mpd.train(); msd.train()
-            wav_fake = gen(mel_in)
-            min_len = min(wav_real.size(-1), wav_fake.size(-1))
-            wav_r = wav_real[..., :min_len]
-            wav_f = wav_fake[..., :min_len]
+    ema: Optional[ModelEMA] = ModelEMA(gen, decay=args.ema_decay) if float(args.ema_decay) > 0.0 else None
+    if ema is not None and resume_ema_state is not None:
+        ema.load_state_dict(resume_ema_state, model=gen)
 
-            opt_d.zero_grad(set_to_none=True)
-            y_dr, y_df, _, _ = mpd(wav_r, wav_f.detach())
-            y_sr, y_sf, _, _ = msd(wav_r, wav_f.detach())
-            loss_d = discriminator_loss(y_dr, y_df) + discriminator_loss(y_sr, y_sf)
-            loss_d.backward()
-            opt_d.step()
+    print(
+        f"[Вокодер {args.arch} START] samples={len(train_ds)} ({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
+        f"lr={eff_lr:.2e} ({lr_sched.mode}, gamma={args.lr_gamma}) | ema={args.ema_decay if ema else 0.0} | "
+        f"val=mel_l1+stft (без GAN early stopping)"
+    )
 
-            # 2. Шаг генератора
-            opt_g.zero_grad(set_to_none=True)
-            y_dr, y_df, fm_pr, fm_pf = mpd(wav_r, wav_f)
-            y_sr, y_sf, fm_sr, fm_sf = msd(wav_r, wav_f)
+    loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, drop_last=drop_last)
 
-            loss_adv = generator_loss(y_df) + generator_loss(y_sf)
-            loss_fm = feature_matching_loss(fm_pr, fm_pf) + feature_matching_loss(fm_sr, fm_sf)
-            loss_stft = stft_loss_fn(wav_f, wav_r)
-            loss_mel = F.l1_loss(mel_ext(wav_f.squeeze(1)), mel_ext(wav_r.squeeze(1))) * 45.0
-            loss_g = loss_adv + loss_fm + loss_stft * 5.0 + loss_mel
-            loss_g.backward()
-            torch.nn.utils.clip_grad_norm_(gen.parameters(), 10.0)
-            opt_g.step()
+    def _save_vocoder(is_best_flag: bool = False) -> None:
+        state = {
+            "step": step,
+            "epoch": round(step_to_epoch(step, batches_per_epoch), 3),
+            "arch": args.arch,
+            "engine": f"vocoder:{args.arch}",
+            "model_name": m_name,
+            "best_val": best_val,
+            "best_val_metric": "val/mel_l1",
+            "gen": gen.state_dict(),
+            "mpd": mpd.state_dict(),
+            "msd": msd.state_dict(),
+            "opt_g": opt_g.state_dict(),
+            "opt_d": opt_d.state_dict(),
+            "lr_scheduler": lr_sched.state_dict(),
+        }
+        if ema is not None:
+            state["ema"] = ema.state_dict()
+        tmp = out_dir / "latest.pt.tmp"
+        torch.save(state, str(tmp))
+        tmp.replace(latest_p)
+        if is_best_flag:
+            if ema is not None:
+                with ema.apply_to(gen):
+                    best_state = dict(state)
+                    best_state["gen"] = gen.state_dict()
+                    best_state["is_ema"] = True
+                torch.save(best_state, str(out_dir / "best_val.pt"))
+            else:
+                torch.save(state, str(out_dir / "best_val.pt"))
 
-            step += 1
-            if step % 50 == 0:
-                print(f"[{args.arch} шаг {step:06d}] loss_g={float(loss_g):.3f} | mel={float(loss_mel):.3f} | stft={float(loss_stft):.3f} | loss_d={float(loss_d):.3f}")
-                if tb:
-                    tb.add_scalar("train/loss_g", float(loss_g), step)
-                    tb.add_scalar("train/loss_mel", float(loss_mel), step)
-                    tb.add_scalar("train/loss_stft", float(loss_stft), step)
-                    tb.add_scalar("train/loss_d", float(loss_d), step)
+    last_saved_step = step
+    try:
+        while step < max_steps:
+            for wav_real, mel_in in loader:
+                if step >= max_steps:
+                    break
+                cur_lr = lr_sched.apply([opt_g, opt_d], step)
 
-            is_best = False
-            if step % args.eval_every == 0 and len(val_ds) > 0:
-                gen.eval()
-                val_stft = []
-                with torch.no_grad():
-                    for vi in range(min(len(val_ds), 8)):
-                        vw, vm = val_ds[vi]
-                        vw = vw.unsqueeze(0).to(device)
-                        vm = vm.unsqueeze(0).to(device)
-                        vf = gen(vm)
-                        ml = min(vw.size(-1), vf.size(-1))
-                        val_stft.append(float(stft_loss_fn(vf[..., :ml], vw[..., :ml])))
-                        if vi == 0:
-                            fake_mel_np = mel_ext(vf[..., :ml].squeeze(1))[0].cpu().numpy()
-                            save_vocoder_mel_preview(
-                                out_dir / "previews" / f"preview_{step:06d}.png",
-                                vm[0].cpu().numpy(),
-                                fake_mel_np,
-                                mel_ext.retro_cutoff_bin,
-                                step,
-                                arch=args.arch,
-                                tb_writer=tb,
-                            )
-                            if tb:
-                                tb.add_audio("val/gen", vf[0].cpu(), step, sample_rate=cfg.sample_rate)
-                                tb.add_audio("val/real", vw[0].cpu(), step, sample_rate=cfg.sample_rate)
-                mean_v = float(np.mean(val_stft))
-                is_best = mean_v < best_val
-                if is_best:
-                    best_val = mean_v
-                    print(f"[{args.arch} BEST VAL] val_stft={best_val:.4f} -> best_val.pt")
-                if tb:
-                    tb.add_scalar("val/stft", mean_v, step)
+                wav_real = wav_real.to(device)
+                mel_in = mel_in.to(device)
 
-            if step % args.save_every == 0 or is_best:
-                state = {"step": step, "arch": args.arch, "engine": f"vocoder:{args.arch}",
-                         "model_name": m_name, "best_val": best_val,
-                         "gen": gen.state_dict(), "mpd": mpd.state_dict(), "msd": msd.state_dict(),
-                         "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict()}
-                tmp = out_dir / "latest.pt.tmp"
-                torch.save(state, str(tmp))
-                tmp.replace(latest_p)
-                if is_best:
-                    torch.save(state, str(out_dir / "best_val.pt"))
+                # 1. Шаг дискриминаторов
+                gen.train(); mpd.train(); msd.train()
+                wav_fake = gen(mel_in)
+                min_len = min(wav_real.size(-1), wav_fake.size(-1))
+                wav_r = wav_real[..., :min_len]
+                wav_f = wav_fake[..., :min_len]
 
-    export_vocoder_onnx(gen, onnx_out, cfg.n_mels)
+                opt_d.zero_grad(set_to_none=True)
+                y_dr, y_df, _, _ = mpd(wav_r, wav_f.detach())
+                y_sr, y_sf, _, _ = msd(wav_r, wav_f.detach())
+                loss_d = discriminator_loss(y_dr, y_df) + discriminator_loss(y_sr, y_sf)
+                loss_d.backward()
+                opt_d.step()
+
+                # 2. Шаг генератора
+                opt_g.zero_grad(set_to_none=True)
+                y_dr, y_df, fm_pr, fm_pf = mpd(wav_r, wav_f)
+                y_sr, y_sf, fm_sr, fm_sf = msd(wav_r, wav_f)
+
+                loss_adv = generator_loss(y_df) + generator_loss(y_sf)
+                loss_fm = feature_matching_loss(fm_pr, fm_pf) + feature_matching_loss(fm_sr, fm_sf)
+                loss_stft = stft_loss_fn(wav_f, wav_r)
+                loss_mel_raw = F.l1_loss(mel_ext(wav_f.squeeze(1)), mel_ext(wav_r.squeeze(1)))
+                loss_mel = loss_mel_raw * 45.0
+                loss_g = loss_adv + loss_fm + loss_stft * 5.0 + loss_mel
+                loss_g.backward()
+                torch.nn.utils.clip_grad_norm_(gen.parameters(), 10.0)
+                opt_g.step()
+
+                if ema is not None:
+                    ema.update(gen)
+
+                step += 1
+                if step % 50 == 0 or step == 1 or step == max_steps:
+                    ep_f = step_to_epoch(step, batches_per_epoch)
+                    pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                    lg_v = float(loss_g.detach().item())
+                    lm_v = float(loss_mel.detach().item())
+                    lmr_v = float(loss_mel_raw.detach().item())
+                    ls_v = float(loss_stft.detach().item())
+                    ld_v = float(loss_d.detach().item())
+                    print(
+                        f"[{args.arch} | {pos_s}] loss_g={lg_v:.3f} | mel={lm_v:.3f} "
+                        f"| stft={ls_v:.3f} | loss_d={ld_v:.3f} | lr={cur_lr:.3e}"
+                    )
+                    if tb:
+                        tb.add_scalar("train/loss_g", lg_v, step)
+                        tb.add_scalar("train/loss_mel", lm_v, step)
+                        tb.add_scalar("train/mel_l1", lmr_v, step)
+                        tb.add_scalar("train/loss_stft", ls_v, step)
+                        tb.add_scalar("train/loss_d", ld_v, step)
+                        tb.add_scalar("train/lr", cur_lr, step)
+                        tb.add_scalar("train/epoch", ep_f, step)
+
+                is_best = False
+                if (step % args.eval_every == 0 or step == max_steps) and len(val_ds) > 0:
+                    ema_ctx = ema.apply_to(gen) if ema is not None else contextlib.nullcontext()
+                    with ema_ctx:
+                        gen.eval()
+                        val_stft, val_mel_l1 = [], []
+                        with torch.no_grad():
+                            for vi in range(min(len(val_ds), 8)):
+                                vw, vm = val_ds[vi]
+                                vw = vw.unsqueeze(0).to(device)
+                                vm = vm.unsqueeze(0).to(device)
+                                vf = gen(vm)
+                                ml = min(vw.size(-1), vf.size(-1))
+                                vw_s = vw[..., :ml]
+                                vf_s = vf[..., :ml]
+                                val_stft.append(float(stft_loss_fn(vf_s, vw_s)))
+                                mel_f = mel_ext(vf_s.squeeze(1))
+                                mel_r = mel_ext(vw_s.squeeze(1))
+                                tm = min(mel_f.size(-1), mel_r.size(-1))
+                                val_mel_l1.append(float(F.l1_loss(mel_f[..., :tm], mel_r[..., :tm]).item()))
+                                if vi == 0:
+                                    fake_mel_np = mel_f[0].cpu().numpy()
+                                    save_vocoder_mel_preview(
+                                        out_dir / "previews" / f"preview_{step:06d}.png",
+                                        vm[0].cpu().numpy(),
+                                        fake_mel_np,
+                                        mel_ext.retro_cutoff_bin,
+                                        step,
+                                        arch=args.arch,
+                                        tb_writer=tb,
+                                    )
+                                    if tb:
+                                        tb.add_audio("val/gen", vf[0].cpu(), step, sample_rate=cfg.sample_rate)
+                                        tb.add_audio("val/real", vw[0].cpu(), step, sample_rate=cfg.sample_rate)
+                        mean_mel = float(np.mean(val_mel_l1))
+                        mean_stft = float(np.mean(val_stft))
+                        is_best = mean_mel < best_val
+                        if is_best:
+                            best_val = mean_mel
+                        pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                        tag = " [NEW BEST -> best_val.pt]" if is_best else ""
+                        print(
+                            f"[{args.arch} VAL | {pos_s}] val_mel_l1={mean_mel:.4f} (best={best_val:.4f}) "
+                            f"| val_stft={mean_stft:.4f}{tag}"
+                        )
+                        if tb:
+                            tb.add_scalar("val/mel_l1", mean_mel, step)
+                            tb.add_scalar("val/stft", mean_stft, step)
+
+                if step % args.save_every == 0 or is_best or step == max_steps:
+                    _save_vocoder(is_best_flag=is_best)
+                    last_saved_step = step
+    except KeyboardInterrupt:
+        print(f"\n[Вокодер {args.arch} ПАУЗА] Остановка на шаге {step}. Сохраняем latest.pt...")
+
+    if step != last_saved_step:
+        _save_vocoder(is_best_flag=False)
+
+    # Экспортируем в ONNX сглаженные EMA-веса генератора (если EMA включён и установлен пакет onnx)
+    ema_ctx = ema.apply_to(gen) if ema is not None else contextlib.nullcontext()
+    with ema_ctx:
+        try:
+            export_vocoder_onnx(gen, onnx_out, cfg.n_mels)
+        except Exception as exc:
+            print(f"[ONNX Вокодер] Экспорт пропущен ({exc}); .pt чекпоинты сохранены в {out_dir}")
     if tb:
         tb.close()
-    print(f"[ГОТОВО] Вокодер {args.arch} обучен до шага {step}.")
+    ep_final = step_to_epoch(step, batches_per_epoch)
+    print(f"[ГОТОВО] Вокодер {args.arch} обучен до шага {step} (эпоха {ep_final:.2f}).")
 
 
 if __name__ == "__main__":

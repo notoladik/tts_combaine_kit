@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 autopatch_legacy_repos.py — Автоматическое оживление заброшенных TTS-репозиториев
-2017–2022 годов в современном Google Colab (PyTorch 2.x, CUDA 12, Librosa >= 0.10, NumPy 2.x).
+2017–2022 годов в современном Google Colab (PyTorch 2.x, Python 3.12/3.13, CUDA 12, Librosa >= 0.10, NumPy 2.x).
 """
 
 import re
@@ -81,6 +81,125 @@ APEX_SHIM_LINES = [
     "        yield loss",
 ]
 
+# Drop-in замена tf.contrib.training.HParams с поддержкой .parse(), .values(), .get() и списков ['...']
+COMPAT_HPARAMS_BLOCK = '''
+import ast as _ast
+import logging as _logging
+
+class _CompatHParams:
+    """Drop-in замена tf.contrib.training.HParams без зависимости от TensorFlow 1.x."""
+    def __init__(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+    def values(self):
+        return dict(self.__dict__)
+
+    def get(self, key, default=None):
+        return self.__dict__.get(key, default)
+
+    def set_hparam(self, key, value):
+        setattr(self, key, value)
+
+    def __contains__(self, key):
+        return key in self.__dict__
+
+    def __getitem__(self, key):
+        return self.__dict__[key]
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+    def parse(self, hparams_string):
+        if not hparams_string:
+            return self
+        parts = []
+        buf = []
+        depth = 0
+        in_quote = None
+        for ch in str(hparams_string):
+            if in_quote:
+                buf.append(ch)
+                if ch == in_quote:
+                    in_quote = None
+            elif ch in ("'", '"'):
+                in_quote = ch
+                buf.append(ch)
+            elif ch in ("[", "(", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in ("]", ")", "}"):
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            parts.append("".join(buf).strip())
+        for item in parts:
+            if not item or "=" not in item:
+                continue
+            k, raw_v = item.split("=", 1)
+            k = k.strip()
+            raw_v = raw_v.strip()
+            cur = self.__dict__.get(k, None)
+            if raw_v.lower() in ("true", "false"):
+                val = (raw_v.lower() == "true")
+            else:
+                try:
+                    val = _ast.literal_eval(raw_v)
+                except Exception:
+                    if isinstance(cur, bool):
+                        val = raw_v.lower() in ("1", "true", "yes")
+                    elif isinstance(cur, int) and not isinstance(cur, bool):
+                        try:
+                            val = int(raw_v)
+                        except ValueError:
+                            val = raw_v
+                    elif isinstance(cur, float):
+                        try:
+                            val = float(raw_v)
+                        except ValueError:
+                            val = raw_v
+                    else:
+                        val = raw_v
+            setattr(self, k, val)
+        return self
+
+class _CompatTFShim:
+    logging = _logging
+    class contrib:
+        class training:
+            HParams = _CompatHParams
+
+tf = _CompatTFShim()
+'''.strip()
+
+WEBRTCVAD_SHIM_LINES = [
+    "# Pure-NumPy fallback для webrtcvad на Python 3.12/3.13 (когда C-расширение webrtcvad не собирается)",
+    "import numpy as np",
+    "",
+    "class Vad:",
+    "    def __init__(self, mode=3):",
+    "        self.mode = int(mode)",
+    "        # Порог RMS по агрессивности режима 0..3",
+    "        self._rms_thresh = (0.004, 0.007, 0.011, 0.016)[max(0, min(3, self.mode))]",
+    "",
+    "    def set_mode(self, mode):",
+    "        self.__init__(mode)",
+    "",
+    "    def is_speech(self, buf, sample_rate, length=None):",
+    "        if not buf:",
+    "            return False",
+    "        pcm = np.frombuffer(buf, dtype=np.int16).astype(np.float32) / 32768.0",
+    "        if pcm.size == 0:",
+    "            return False",
+    "        rms = float(np.sqrt(np.mean(pcm * pcm)))",
+    "        return rms >= self._rms_thresh",
+]
+
 MONOTONIC_ALIGN_LINES = [
     "# Чистая замена Cython monotonic_align (с автоускорением через Numba)",
     "import numpy as np",
@@ -98,6 +217,8 @@ MONOTONIC_ALIGN_LINES = [
     "    b = paths.shape[0]",
     "    for i in prange(b):",
     "        t_y, t_x = t_ys[i], t_xs[i]",
+    "        if t_y <= 0 or t_x <= 0:",
+    "            continue",
     "        for y in range(t_y):",
     "            for x in range(max(0, t_x + y - t_y), min(t_x, y + 1)):",
     "                if x == 0 and y == 0:",
@@ -118,20 +239,57 @@ MONOTONIC_ALIGN_LINES = [
     "",
     "def maximum_path(neg_cent: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:",
     "    device, dtype = neg_cent.device, neg_cent.dtype",
-    "    neg_np = neg_cent.detach().cpu().numpy().astype(np.float32)",
+    "    neg_masked = (neg_cent * mask).detach().cpu().numpy().astype(np.float32)",
     "    mask_np = mask.detach().cpu().numpy()",
     "    t_x = mask_np.sum(axis=1)[:, 0].astype(np.int32)",
     "    t_y = mask_np.sum(axis=2)[:, 0].astype(np.int32)",
     "    transposed = False",
-    "    if neg_np.shape[1] == mask_np.shape[1] and neg_np.shape[2] == mask_np.shape[2]:",
-    "        neg_np = np.transpose(neg_np, (0, 2, 1)).copy()",
+    "    if neg_masked.shape[1] == mask_np.shape[1] and neg_masked.shape[2] == mask_np.shape[2]:",
+    "        neg_masked = np.transpose(neg_masked, (0, 2, 1)).copy()",
     "        transposed = True",
-    "    paths = np.zeros_like(neg_np, dtype=np.int32)",
-    "    _max_path_jit(paths, neg_np, t_y, t_x)",
+    "    paths = np.zeros_like(neg_masked, dtype=np.int32)",
+    "    _max_path_jit(paths, neg_masked, t_y, t_x)",
     "    if transposed:",
     "        paths = np.transpose(paths, (0, 2, 1))",
     "    return torch.from_numpy(paths).to(device=device, dtype=dtype)",
 ]
+
+
+def _patch_multiline_stft(src: str) -> str:
+    """Добавляет return_complex=True и torch.view_as_real в однострочные и многострочные вызовы torch.stft(...)."""
+    out = []
+    pos = 0
+    needle = "torch.stft("
+    while True:
+        idx = src.find(needle, pos)
+        if idx == -1:
+            out.append(src[pos:])
+            break
+        # Не трогаем уже обёрнутый вызов
+        prefix_tail = src[max(0, idx - 32):idx]
+        if "view_as_real(" in prefix_tail:
+            out.append(src[pos:idx + len(needle)])
+            pos = idx + len(needle)
+            continue
+        depth = 1
+        j = idx + len(needle)
+        while j < len(src) and depth > 0:
+            if src[j] == "(":
+                depth += 1
+            elif src[j] == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            out.append(src[pos:])
+            break
+        inner = src[idx + len(needle):j - 1]
+        out.append(src[pos:idx])
+        if "return_complex" in inner:
+            out.append(src[idx:j])
+        else:
+            out.append(f"torch.view_as_real(torch.stft({inner}, return_complex=True))")
+        pos = j
+    return "".join(out)
 
 
 def patch_python_text(src: str) -> str:
@@ -139,6 +297,7 @@ def patch_python_text(src: str) -> str:
     src = re.sub(r"\bnp\.int\b(?!\d)", "int", src)
     src = re.sub(r"\bnp\.complex\b(?!\d)", "np.complex128", src)
 
+    # Librosa >= 0.10 требует именованные аргументы для mel()
     src = re.sub(
         r"librosa_mel_fn\s*\(\s*([^,=\n]+)\s*,\s*([^,=\n]+)\s*,\s*([^,=\n]+)\s*,\s*([^,=\n]+)\s*,\s*([^)=\n]+)\s*\)",
         r"librosa_mel_fn(sr=\1, n_fft=\2, n_mels=\3, fmin=\4, fmax=\5)",
@@ -157,19 +316,38 @@ def patch_python_text(src: str) -> str:
         return f"torch.load({inner}, weights_only=False)"
     src = re.sub(r"torch\.load\(([^()\n]+)\)", _fix_torch_load, src)
 
-    def _fix_stft(m):
-        inner = m.group(1)
-        if "return_complex" in inner:
-            return m.group(0)
-        return f"torch.view_as_real(torch.stft({inner}, return_complex=True))"
-    src = re.sub(r"torch\.stft\(([^()\n]+)\)", _fix_stft, src)
+    src = _patch_multiline_stft(src)
 
-    if "import tensorflow as tf" in src and "tf.contrib" in src:
-        src = src.replace(
-            "import tensorflow as tf",
-            "import tensorflow.compat.v1 as tf\ntf.disable_v2_behavior()\nfrom types import SimpleNamespace"
+    # PyTorch 2.x: dist.reduce_op -> dist.ReduceOp, tensorboardX -> torch.utils.tensorboard
+    src = src.replace("dist.reduce_op.SUM", "dist.ReduceOp.SUM")
+    src = re.sub(r"\bfrom\s+tensorboardX\s+import\s+SummaryWriter\b", "from torch.utils.tensorboard import SummaryWriter", src)
+
+    # jaywalnut310/vits & vits2: порт '80000' (> 65535!) падает в PyTorch 2.x/Python 3.13, а '6060' часто занят
+    src = re.sub(
+        r"""os\.environ\[(['"])MASTER_PORT\1\]\s*=\s*(['"])(80000|6060)\2""",
+        r"os.environ['MASTER_PORT'] = os.environ.get('MASTER_PORT', '29501')",
+        src,
+    )
+
+    # NVIDIA/tacotron2 hparams.py: tf.contrib.training.HParams -> полноценный _CompatHParams с .parse() и .values()
+    if "tf.contrib.training.HParams" in src and "_CompatHParams" not in src:
+        if "import tensorflow as tf" in src:
+            src = src.replace("import tensorflow as tf", COMPAT_HPARAMS_BLOCK)
+        else:
+            src = COMPAT_HPARAMS_BLOCK + "\n\n" + src
+        src = src.replace("tf.contrib.training.HParams", "_CompatHParams")
+    elif "from types import SimpleNamespace" in src and "hparams.parse(" in src and "_CompatHParams" not in src:
+        # Автопочинка уже клонированного в Colab tacotron2_nvidia, пропатченного старой версией патчера
+        src = re.sub(
+            r"import tensorflow\.compat\.v1 as tf\s*\ntf\.disable_v2_behavior\(\)\s*\nfrom types import SimpleNamespace",
+            COMPAT_HPARAMS_BLOCK,
+            src,
         )
-        src = src.replace("tf.contrib.training.HParams", "SimpleNamespace")
+        src = src.replace("from types import SimpleNamespace", COMPAT_HPARAMS_BLOCK)
+        src = src.replace("SimpleNamespace(", "_CompatHParams(")
+    elif "import tensorflow as tf" in src and "tf.contrib" in src and "_CompatHParams" not in src:
+        src = src.replace("import tensorflow as tf", COMPAT_HPARAMS_BLOCK)
+
     return src
 
 
@@ -179,20 +357,40 @@ def patch_repo_dir(repo_dir: Path):
     (apex_dir / "__init__.py").write_text("from . import amp\n", encoding="utf-8")
     (apex_dir / "amp.py").write_text("\n".join(APEX_SHIM_LINES) + "\n", encoding="utf-8")
 
-    ma_dir = repo_dir / "monotonic_align"
-    if ma_dir.exists():
-        (ma_dir / "__init__.py").write_text("\n".join(MONOTONIC_ALIGN_LINES) + "\n", encoding="utf-8")
+    # Патчим ВСЕ пакеты monotonic_align на любой глубине (vits, vits2, glow_tts, Grad-TTS/model/monotonic_align, Matcha-TTS)
+    ma_patched = 0
+    for ma_dir in repo_dir.rglob("monotonic_align"):
+        if not ma_dir.is_dir():
+            continue
+        # Не трогаем, если уже скомпилирован рабочий бинарник .so/.pyd
+        has_compiled = any(ma_dir.glob("core*.so")) or any(ma_dir.glob("core*.pyd"))
+        if not has_compiled:
+            (ma_dir / "__init__.py").write_text("\n".join(MONOTONIC_ALIGN_LINES) + "\n", encoding="utf-8")
+            ma_patched += 1
 
+    # Если репозиторий использует webrtcvad (например, ForwardTacotron) и реальный пакет не установлен,
+    # кладём рядом pure-NumPy fallback `webrtcvad.py`, который не требует C-компиляции на Python 3.13.
+    uses_webrtcvad = False
     changed = 0
     for py_file in repo_dir.rglob("*.py"):
-        if "apex" in py_file.parts:
+        if "apex" in py_file.parts or py_file.name == "webrtcvad.py":
             continue
         orig = py_file.read_text(encoding="utf-8", errors="replace")
+        if "import webrtcvad" in orig or "from webrtcvad" in orig:
+            uses_webrtcvad = True
         patched = patch_python_text(orig)
         if patched != orig:
             py_file.write_text(patched, encoding="utf-8")
             changed += 1
-    print(f"[Патчер] {repo_dir.name}: внедрён apex-shim, пропатчено .py файлов: {changed}")
+
+    if uses_webrtcvad:
+        try:
+            import webrtcvad  # noqa: F401
+        except ImportError:
+            (repo_dir / "webrtcvad.py").write_text("\n".join(WEBRTCVAD_SHIM_LINES) + "\n", encoding="utf-8")
+
+    extra = f", monotonic_align={ma_patched}" if ma_patched else ""
+    print(f"[Патчер] {repo_dir.name}: внедрён apex-shim{extra}, пропатчено .py файлов: {changed}")
 
 
 def main():

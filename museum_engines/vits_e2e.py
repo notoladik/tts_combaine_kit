@@ -12,10 +12,11 @@ vits_e2e.py — Нативный сквозной E2E VITS (Kim et al., 2021) н
 """
 
 import argparse
+import contextlib
 import math
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -39,6 +40,16 @@ from museum_engines.common_vocoder_losses import (
 )
 from museum_engines.gan_vocoders import HiFiGANGenerator
 from museum_engines.glow_tts import GlowDurationPredictor
+from museum_harness.train_utils import (
+    ModelEMA,
+    OverfitGuard,
+    SmartLRScheduler,
+    compute_batches_per_epoch,
+    format_step_epoch,
+    resolve_auto_warmup_steps,
+    resolve_max_steps,
+    step_to_epoch,
+)
 
 
 class PosteriorEncoder(nn.Module):
@@ -232,6 +243,9 @@ class VITSE2EDataset(FrankensteinDataset):
 
     def __getitem__(self, idx: int) -> Dict:
         item = super().__getitem__(idx)
+        item["phoneme_ids"] = torch.as_tensor(item["phoneme_ids"], dtype=torch.long)
+        item["lang_ids"] = torch.as_tensor(item["lang_ids"], dtype=torch.long)
+        item["mel"] = torch.as_tensor(item["mel"], dtype=torch.float32)
         r = self.rows[idx]
         wav_path = self.root / r["wav"]
         audio, _ = sf.read(str(wav_path), dtype="float32")
@@ -290,8 +304,19 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--segment-frames", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--lr-scheduler", default="plateau", choices=["plateau", "exp", "cosine", "constant"])
+    ap.add_argument("--lr-warmup-steps", type=int, default=-1, help="Разогрев LR в шагах (-1 = авто 3–5%%, 0 = выкл)")
+    ap.add_argument("--lr-patience", type=int, default=2, help="Сколько валидаций ждать до сброса LR (plateau)")
+    ap.add_argument("--lr-factor", type=float, default=0.5, help="Множитель снижения LR на плато")
+    ap.add_argument("--lr-gamma", type=float, default=0.999, help="Коэффициент ExponentialLR на эпоху (режим exp)")
+    ap.add_argument("--min-lr", type=float, default=0.0, help="Нижний предел LR (0 = авто 5%% от стартового)")
+    ap.add_argument("--early-stop-patience", type=int, default=6,
+                    help="Автоостановка по val/mel_l1 после N проверок без рекорда (0 = выкл)")
+    ap.add_argument("--overfit-gap-pct", type=float, default=15.0, help="Порог предупреждения о росте val от рекорда (%%)")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="Опциональный EMA-сглаживатель генератора VITS (0 = выкл)")
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
     ap.add_argument("--max-steps", type=int, default=50000)
+    ap.add_argument("--max-epochs", type=float, default=0.0, help="Целевое число эпох (>0 переопределяет --max-steps)")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--base-ckpt", default="", help="Локальный путь, имя, URL или Drive ID базовой модели")
@@ -341,7 +366,10 @@ def main():
         pass
 
     step = 0
-    best_val = float("inf")
+    resume_sched_state: Optional[Dict] = None
+    resume_guard_state: Optional[Dict] = None
+    resume_ema_state: Optional[Dict] = None
+    legacy_best_val: Optional[float] = None
     b_spks_prev: set[int] = set()
     b_f0_prev: dict[int, float] = {}
     resume_p = (ckpt_dir / "best_val.pt") if args.start_from == "best_val" else (ckpt_dir / "latest.pt")
@@ -355,7 +383,11 @@ def main():
             opt_g.load_state_dict(ck["opt_g"])
             opt_d.load_state_dict(ck["opt_d"])
         step = int(ck.get("step", 0))
-        best_val = float(ck.get("best_val", float("inf")))
+        resume_sched_state = ck.get("lr_scheduler")
+        resume_guard_state = ck.get("overfit_guard")
+        resume_ema_state = ck.get("ema")
+        if "best_val" in ck:
+            legacy_best_val = float(ck["best_val"])
         b_spks_prev = set(int(x) for x in (ck.get("active_speakers") or []))
         b_f0_prev = {int(k): float(v) for k, v in (ck.get("speaker_f0_hz") or {}).items()}
         print(f"[museum:vits] Продолжаем с шага {step} из {resume_p}")
@@ -402,118 +434,231 @@ def main():
     saved_speakers = sorted(b_spks_prev | set(active_speakers)) if args.finetune else active_speakers
     saved_f0 = {**b_f0_prev, **speaker_f0_hz} if args.finetune else speaker_f0_hz
 
-    while step < args.max_steps:
-        sampler = build_balanced_sampler(train_ds)
-        loader = DataLoader(
-            train_ds, batch_size=args.batch_size, sampler=sampler,
-            num_workers=2, pin_memory=(device.type == "cuda"),
-            collate_fn=collate_vits_batch, drop_last=(len(train_ds) >= args.batch_size),
-        )
-        for batch in loader:
-            if step >= args.max_steps:
-                break
-            model.train()
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            out = model.forward_train(**batch, segment_frames=args.segment_frames)
-            wav_real, wav_fake = out["wav_real"], out["wav_fake"]
+    drop_last = len(train_ds) >= args.batch_size
+    batches_per_epoch = compute_batches_per_epoch(len(train_ds), args.batch_size, drop_last=drop_last)
+    max_steps, target_epochs = resolve_max_steps(args.max_steps, args.max_epochs, batches_per_epoch, label="vits")
+    lr_warmup = resolve_auto_warmup_steps(args.lr_warmup_steps, max_steps, is_finetune=bool(args.finetune))
+    if lr_warmup >= max_steps:
+        lr_warmup = max(0, max_steps // 4)
 
-            # 1) Шаг дискриминатора
-            opt_d.zero_grad(set_to_none=True)
-            mpd_r, mpd_f, _, _ = mpd(wav_real, wav_fake.detach())
-            msd_r, msd_f, _, _ = msd(wav_real, wav_fake.detach())
-            loss_d = discriminator_loss(mpd_r, mpd_f) + discriminator_loss(msd_r, msd_f)
-            loss_d.backward()
-            torch.nn.utils.clip_grad_norm_(list(mpd.parameters()) + list(msd.parameters()), 5.0)
-            opt_d.step()
+    lr_sched = SmartLRScheduler(
+        base_lr=eff_lr,
+        mode=args.lr_scheduler,
+        max_steps=max_steps,
+        batches_per_epoch=batches_per_epoch,
+        warmup_steps=lr_warmup,
+        min_lr=args.min_lr,
+        patience=args.lr_patience,
+        factor=args.lr_factor,
+        gamma=args.lr_gamma,
+    )
+    lr_sched.load_state_dict(resume_sched_state)
 
-            # 2) Шаг генератора VITS
-            opt_g.zero_grad(set_to_none=True)
-            mpd_r, mpd_f, fm_p_r, fm_p_f = mpd(wav_real, wav_fake)
-            msd_r, msd_f, fm_s_r, fm_s_f = msd(wav_real, wav_fake)
-            loss_adv = generator_loss(mpd_f) + generator_loss(msd_f)
-            loss_fm = feature_matching_loss(fm_p_r, fm_p_f) + feature_matching_loss(fm_s_r, fm_s_f)
-            mel_real_s = mel_ext(wav_real.squeeze(1))
-            mel_fake_s = mel_ext(wav_fake.squeeze(1))
-            t_min = min(mel_real_s.size(-1), mel_fake_s.size(-1))
-            loss_mel = F.l1_loss(mel_fake_s[..., :t_min], mel_real_s[..., :t_min])
-            loss_stft = stft_loss_fn(wav_real, wav_fake)
+    guard = OverfitGuard(
+        metric_name="val/mel_l1",
+        patience=args.early_stop_patience,
+        gap_warn_pct=args.overfit_gap_pct,
+    )
+    if resume_guard_state is not None:
+        guard.load_state_dict(resume_guard_state)
+    elif legacy_best_val is not None:
+        guard.best_val = legacy_best_val
 
-            loss_g = loss_adv + 2.0 * loss_fm + 45.0 * loss_mel + 2.0 * loss_stft + out["kl_loss"] + out["dur_loss"]
-            loss_g.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            opt_g.step()
+    ema: Optional[ModelEMA] = ModelEMA(model, decay=args.ema_decay) if float(args.ema_decay) > 0.0 else None
+    if ema is not None and resume_ema_state is not None:
+        ema.load_state_dict(resume_ema_state, model=model)
 
-            step += 1
-            if step % 50 == 0:
-                print(
-                    f"[vits шаг {step:06d}] g={float(loss_g):.3f} | d={float(loss_d):.3f} | "
-                    f"mel={float(loss_mel):.4f} | kl={float(out['kl_loss']):.4f} | dur={float(out['dur_loss']):.4f}"
-                )
-                if tb:
-                    tb.add_scalar("train/loss_g", float(loss_g), step)
-                    tb.add_scalar("train/loss_d", float(loss_d), step)
-                    tb.add_scalar("train/mel_loss", float(loss_mel), step)
-                    tb.add_scalar("train/kl_loss", float(out["kl_loss"]), step)
+    print(
+        f"[vits START] samples={len(train_ds)} ({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
+        f"lr={eff_lr:.2e} ({lr_sched.mode}, warmup={lr_warmup}) | early_stop={guard.patience} | ema={args.ema_decay if ema else 0.0}"
+    )
 
-            is_best = False
-            if step % args.eval_every == 0 and len(val_ds) > 0:
-                model.eval()
-                v_mels = []
-                with torch.no_grad():
-                    for vi in range(min(len(val_ds), 6)):
-                        vb = collate_vits_batch([val_ds[vi]])
-                        vb = {k: v.to(device) for k, v in vb.items()}
-                        vo = model.forward_train(**vb, segment_frames=args.segment_frames)
-                        mr = mel_ext(vo["wav_real"].squeeze(1))
-                        mf = mel_ext(vo["wav_fake"].squeeze(1))
-                        tm = min(mr.size(-1), mf.size(-1))
-                        v_mels.append(float(F.l1_loss(mf[..., :tm], mr[..., :tm]).item()))
-                mean_v = float(np.mean(v_mels))
-                is_best = mean_v < best_val
-                if is_best:
-                    best_val = mean_v
-                    print(f"[vits BEST VAL] val_mel={best_val:.4f} -> best_val.pt")
-                if tb:
-                    tb.add_scalar("val/loss", mean_v, step)
-                    try:
-                        s0 = val_ds[0]
-                        inf = model.infer(s0["phoneme_ids"].unsqueeze(0).to(device), speaker_id=int(s0["speaker_id"]))
-                        tb.add_audio("val/sample_audio", inf["wav"][0:1].cpu(), step, sample_rate=cfg.sample_rate)
-                    except Exception:
-                        pass
+    def _save_vits(is_best_flag: bool = False, save_milestone: bool = False) -> None:
+        payload = {
+            "step": step,
+            "epoch": round(step_to_epoch(step, batches_per_epoch), 3),
+            "arch": "vits",
+            "engine": "museum:vits",
+            "model_name": m_name,
+            "active_speakers": saved_speakers,
+            "speaker_f0_hz": saved_f0,
+            "finetune_speaker_id": active_speakers[0] if (args.finetune and active_speakers) else None,
+            "best_val": guard.best_val,
+            "best_val_metric": "val/mel_l1",
+            "config": asdict(cfg),
+            "model": model.state_dict(),
+            "mpd": mpd.state_dict(),
+            "msd": msd.state_dict(),
+            "opt_g": opt_g.state_dict(),
+            "opt_d": opt_d.state_dict(),
+            "lr_scheduler": lr_sched.state_dict(),
+            "overfit_guard": guard.state_dict(),
+        }
+        if ema is not None:
+            payload["ema"] = ema.state_dict()
+        tmp = ckpt_dir / "latest.pt.tmp"
+        torch.save(payload, str(tmp))
+        tmp.replace(ckpt_dir / "latest.pt")
+        if is_best_flag:
+            if ema is not None:
+                with ema.apply_to(model):
+                    best_payload = dict(payload)
+                    best_payload["model"] = model.state_dict()
+                    best_payload["is_ema"] = True
+                torch.save(best_payload, str(ckpt_dir / "best_val.pt"))
+            else:
+                torch.save(payload, str(ckpt_dir / "best_val.pt"))
+        if save_milestone and step > 0 and step % (args.save_every * 5) == 0:
+            torch.save(payload, str(ckpt_dir / f"step_{step:07d}.pt"))
+        try:
+            from museum_harness.model_registry import register_active_run
+            p_best = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
+            register_active_run(
+                drive_guess, "museum:vits", m_name, ckpt_dir, p_best,
+                speaker_id=active_speakers[0] if active_speakers else 0,
+                extra={"step": step, "active_speakers": active_speakers},
+            )
+        except Exception:
+            pass
 
-            if step % args.save_every == 0 or is_best:
-                payload = {
-                    "step": step, "arch": "vits", "engine": "museum:vits",
-                    "model_name": m_name, "active_speakers": saved_speakers,
-                    "speaker_f0_hz": saved_f0,
-                    "finetune_speaker_id": active_speakers[0] if (args.finetune and active_speakers) else None,
-                    "best_val": best_val, "config": asdict(cfg),
-                    "model": model.state_dict(), "mpd": mpd.state_dict(), "msd": msd.state_dict(),
-                    "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(),
-                }
-                tmp = ckpt_dir / "latest.pt.tmp"
-                torch.save(payload, str(tmp))
-                tmp.replace(ckpt_dir / "latest.pt")
-                if is_best:
-                    torch.save(payload, str(ckpt_dir / "best_val.pt"))
-                if step % (args.save_every * 5) == 0:
-                    torch.save(payload, str(ckpt_dir / f"step_{step:07d}.pt"))
-                try:
-                    from museum_harness.model_registry import register_active_run
-                    drive_guess = ckpt_dir.parents[1] if ckpt_dir.parent.name == "museum_runs" else ckpt_dir.parent
-                    p_best = (ckpt_dir / "best_val.pt") if (ckpt_dir / "best_val.pt").exists() else (ckpt_dir / "latest.pt")
-                    register_active_run(
-                        drive_guess, "museum:vits", m_name, ckpt_dir, p_best,
-                        speaker_id=active_speakers[0] if active_speakers else 0,
-                        extra={"step": step, "active_speakers": active_speakers},
+    early_stopped = False
+    last_saved_step = step
+    try:
+        while step < max_steps and not early_stopped:
+            sampler = build_balanced_sampler(train_ds)
+            loader = DataLoader(
+                train_ds, batch_size=args.batch_size, sampler=sampler,
+                num_workers=2, pin_memory=(device.type == "cuda"),
+                collate_fn=collate_vits_batch, drop_last=drop_last,
+            )
+            for batch in loader:
+                if step >= max_steps or early_stopped:
+                    break
+                cur_lr = lr_sched.apply([opt_g, opt_d], step)
+                model.train()
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                out = model.forward_train(**batch, segment_frames=args.segment_frames)
+                wav_real, wav_fake = out["wav_real"], out["wav_fake"]
+
+                # 1) Шаг дискриминатора
+                opt_d.zero_grad(set_to_none=True)
+                mpd_r, mpd_f, _, _ = mpd(wav_real, wav_fake.detach())
+                msd_r, msd_f, _, _ = msd(wav_real, wav_fake.detach())
+                loss_d = discriminator_loss(mpd_r, mpd_f) + discriminator_loss(msd_r, msd_f)
+                loss_d.backward()
+                torch.nn.utils.clip_grad_norm_(list(mpd.parameters()) + list(msd.parameters()), 5.0)
+                opt_d.step()
+
+                # 2) Шаг генератора VITS
+                opt_g.zero_grad(set_to_none=True)
+                mpd_r, mpd_f, fm_p_r, fm_p_f = mpd(wav_real, wav_fake)
+                msd_r, msd_f, fm_s_r, fm_s_f = msd(wav_real, wav_fake)
+                loss_adv = generator_loss(mpd_f) + generator_loss(msd_f)
+                loss_fm = feature_matching_loss(fm_p_r, fm_p_f) + feature_matching_loss(fm_s_r, fm_s_f)
+                mel_real_s = mel_ext(wav_real.squeeze(1))
+                mel_fake_s = mel_ext(wav_fake.squeeze(1))
+                t_min = min(mel_real_s.size(-1), mel_fake_s.size(-1))
+                loss_mel = F.l1_loss(mel_fake_s[..., :t_min], mel_real_s[..., :t_min])
+                loss_stft = stft_loss_fn(wav_real, wav_fake)
+
+                loss_g = loss_adv + 2.0 * loss_fm + 45.0 * loss_mel + 2.0 * loss_stft + out["kl_loss"] + out["dur_loss"]
+                loss_g.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                opt_g.step()
+
+                if ema is not None:
+                    ema.update(model)
+
+                mel_val = float(loss_mel.detach().item())
+                guard.record_train(mel_val)
+                step += 1
+
+                if step % 50 == 0 or step == 1 or step == max_steps:
+                    ep_f = step_to_epoch(step, batches_per_epoch)
+                    pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                    print(
+                        f"[vits | {pos_s}] g={float(loss_g.detach().item()):.3f} | d={float(loss_d.detach().item()):.3f} | "
+                        f"mel={mel_val:.4f} | kl={float(out['kl_loss'].detach().item()):.4f} | dur={float(out['dur_loss'].detach().item()):.4f} | lr={cur_lr:.2e}"
                     )
-                except Exception:
-                    pass
+                    if tb:
+                        tb.add_scalar("train/loss_g", float(loss_g.detach().item()), step)
+                        tb.add_scalar("train/loss_d", float(loss_d.detach().item()), step)
+                        tb.add_scalar("train/mel_loss", mel_val, step)
+                        tb.add_scalar("train/kl_loss", float(out["kl_loss"].detach().item()), step)
+                        tb.add_scalar("train/dur", float(out["dur_loss"].detach().item()), step)
+                        tb.add_scalar("train/lr", cur_lr, step)
+                        tb.add_scalar("train/epoch", ep_f, step)
 
+                is_best = False
+                if (step % args.eval_every == 0 or step == max_steps) and len(val_ds) > 0:
+                    ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                    with ema_ctx:
+                        model.eval()
+                        v_mels, v_durs, v_kls = [], [], []
+                        fork_devices = [device] if device.type == "cuda" else []
+                        with torch.no_grad(), torch.random.fork_rng(devices=fork_devices):
+                            torch.manual_seed(1234)
+                            for vi in range(min(len(val_ds), 8)):
+                                vb = collate_vits_batch([val_ds[vi]])
+                                vb = {k: v.to(device) for k, v in vb.items()}
+                                vo = model.forward_train(**vb, segment_frames=args.segment_frames)
+                                mr = mel_ext(vo["wav_real"].squeeze(1))
+                                mf = mel_ext(vo["wav_fake"].squeeze(1))
+                                tm = min(mr.size(-1), mf.size(-1))
+                                v_mels.append(float(F.l1_loss(mf[..., :tm], mr[..., :tm]).item()))
+                                v_durs.append(float(vo["dur_loss"].item()))
+                                v_kls.append(float(vo["kl_loss"].item()))
+                        mean_v_mel = float(np.mean(v_mels))
+                        mean_v_dur = float(np.mean(v_durs))
+                        mean_v_kl = float(np.mean(v_kls))
+
+                        res = guard.check_eval(mean_v_mel, step=step, min_step=lr_warmup)
+                        reduced, old_lr, new_lr = lr_sched.step_plateau(mean_v_mel, step=step, min_step=lr_warmup)
+                        is_best = bool(res["is_best"])
+
+                        pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                        tag = " [NEW BEST -> best_val.pt]" if is_best else ""
+                        print(
+                            f"[vits VAL | {pos_s}] val_mel_l1={mean_v_mel:.4f} (best={guard.best_val:.4f}) | "
+                            f"val_dur={mean_v_dur:.4f} | val_kl={mean_v_kl:.4f} | bad={res['bad_evals']}/{guard.patience or 'off'}{tag}"
+                        )
+                        if res["gap_warning"]:
+                            print(res["gap_warning"])
+                        if reduced:
+                            print(
+                                f"[vits LR PLATEAU] val/mel_l1 не улучшался -> снижаем lr: "
+                                f"{old_lr:.2e} -> {new_lr:.2e}"
+                            )
+                        if tb:
+                            tb.add_scalar("val/loss", mean_v_mel, step)
+                            tb.add_scalar("val/mel_l1", mean_v_mel, step)
+                            tb.add_scalar("val/dur", mean_v_dur, step)
+                            tb.add_scalar("val/kl", mean_v_kl, step)
+                            tb.add_scalar("val/overfit_gap_pct", float(res["gap_pct"]), step)
+                            try:
+                                s0 = val_ds[0]
+                                inf = model.infer(s0["phoneme_ids"].unsqueeze(0).to(device), speaker_id=int(s0["speaker_id"]))
+                                tb.add_audio("val/sample_audio", inf["wav"][0:1].cpu(), step, sample_rate=cfg.sample_rate)
+                            except Exception:
+                                pass
+
+                    if res["should_stop"]:
+                        print(res["stop_reason"])
+                        early_stopped = True
+
+                if step % args.save_every == 0 or is_best or step == max_steps or early_stopped:
+                    _save_vits(is_best_flag=is_best, save_milestone=(step % args.save_every == 0))
+                    last_saved_step = step
+    except KeyboardInterrupt:
+        print(f"\n[vits ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt...")
+
+    if step != last_saved_step:
+        _save_vits(is_best_flag=False, save_milestone=False)
     if tb:
         tb.close()
-    print(f"[ГОТОВО] museum:vits обучен до шага {step}.")
+    ep_final = step_to_epoch(step, batches_per_epoch)
+    reason = " (early stopping)" if early_stopped else ""
+    print(f"[ГОТОВО] museum:vits обучен до шага {step} (эпоха {ep_final:.2f}){reason}.")
 
 
 if __name__ == "__main__":

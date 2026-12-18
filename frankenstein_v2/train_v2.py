@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """
 train_v2.py — Обучение и LoRA-файнтюн FrankensteinTTS v2 (OT-CFM + RoPE + Stochastic Duration).
-Поддерживает выборочные аудио-профили (22k_80mel / 24k_100mel / 44k_128mel), AMP, cosine LR decay,
-валидацию (best_val.pt), шаговые снимки (step_XXXXXX.pt) и безопасный LoRA-файнтюн.
+Поддерживает выборочные аудио-профили (22k_80mel / 24k_100mel / 44k_128mel), AMP,
+подсчёт эпох (MAX_EPOCHS), умный ReduceLROnPlateau / cosine LR decay, EMA-веса (0.999),
+раздельные val-метрики (val/cfm, val/dur, val/prior, val/f0), контроль разрыва и early stopping.
 """
 
 import argparse
-import math
+import contextlib
 import os
 import tempfile
 from dataclasses import asdict
@@ -16,6 +17,16 @@ from typing import Dict, Optional
 
 import torch
 from torch.utils.data import DataLoader
+
+from museum_harness.train_utils import (
+    ModelEMA,
+    OverfitGuard,
+    SmartLRScheduler,
+    compute_batches_per_epoch,
+    format_step_epoch,
+    resolve_max_steps,
+    step_to_epoch,
+)
 
 from .config_v2 import AUDIO_PROFILES, FrankensteinV2Config
 from .dataset_v2 import FrankensteinV2Dataset, collate_v2
@@ -48,30 +59,33 @@ def _atomic_save(payload: Dict, target: Path) -> None:
         raise
 
 
-def _compute_lr(base_lr: float, step: int, max_steps: int, warmup_steps: int) -> float:
-    if warmup_steps > 0 and step < warmup_steps:
-        return base_lr * float(step + 1) / float(warmup_steps)
-    denom = max(1, max_steps - warmup_steps)
-    progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
-    min_lr = base_lr * 0.05
-    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
-
-
 @torch.no_grad()
-def _evaluate(model: FrankensteinTTSv2, val_loader: DataLoader, device: torch.device, use_amp: bool) -> float:
+def _evaluate(
+    model: FrankensteinTTSv2,
+    val_loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+) -> Dict[str, float]:
+    """Детерминированная оценка на валидации с раздельными метриками (cfm, dur, prior, f0, loss)."""
     model.eval()
-    total = 0.0
+    sums = {"loss": 0.0, "cfm": 0.0, "dur": 0.0, "prior": 0.0, "f0": 0.0, "style_grl": 0.0}
     n = 0
-    for batch in val_loader:
-        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-            out = model.forward_train(**batch, use_ref_style_prob=0.0, inpaint_prob=0.0)
-        total += float(out["loss"].item())
-        n += 1
-        if n >= 16:
-            break
+    fork_devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices):
+        torch.manual_seed(1234)
+        for batch in val_loader:
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                out = model.forward_train(**batch, use_ref_style_prob=0.0, inpaint_prob=0.0)
+            for k in sums:
+                if k in out:
+                    sums[k] += float(out[k].item())
+            n += 1
+            if n >= 16:
+                break
     model.train()
-    return total / max(1, n)
+    denom = float(max(1, n))
+    return {k: v / denom for k, v in sums.items()}
 
 
 def _setup_lora_finetune(model: FrankensteinTTSv2, lora_r: int, target_spk: int, donor_spk: int) -> int:
@@ -104,7 +118,15 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-steps", type=int, default=50000)
-    ap.add_argument("--warmup-steps", type=int, default=2000)
+    ap.add_argument("--max-epochs", type=float, default=0.0, help="Целевое число эпох (>0 переопределяет --max-steps)")
+    ap.add_argument("--warmup-steps", type=int, default=1000)
+    ap.add_argument("--lr-scheduler", default="plateau", choices=["plateau", "cosine", "constant"])
+    ap.add_argument("--lr-patience", type=int, default=2, help="Сколько валидаций без рекорда ждать до сброса LR (plateau)")
+    ap.add_argument("--lr-factor", type=float, default=0.5, help="Во сколько раз резать LR при плато")
+    ap.add_argument("--min-lr", type=float, default=0.0, help="Нижний предел LR (0 = авто 5%% от стартового)")
+    ap.add_argument("--early-stop-patience", type=int, default=6, help="Автоостановка по val/cfm после N проверок без рекорда (0 = выкл)")
+    ap.add_argument("--overfit-gap-pct", type=float, default=15.0, help="Порог предупреждения о росте val от рекорда (%%)")
+    ap.add_argument("--ema-decay", type=float, default=0.999, help="Коэффициент EMA-весов (0 = выкл; 0.999 стандарт для OT-CFM)")
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
@@ -129,8 +151,11 @@ def main() -> None:
     model = FrankensteinTTSv2(cfg).to(device)
 
     step = 0
-    best_val = float("inf")
     resume_opt_state: Optional[Dict] = None
+    resume_sched_state: Optional[Dict] = None
+    resume_guard_state: Optional[Dict] = None
+    resume_ema_state: Optional[Dict] = None
+    legacy_best_val: Optional[float] = None
 
     if args.finetune_lora:
         base_p = Path(args.base_ckpt) if args.base_ckpt else (ckpt_dir / "best_val.pt")
@@ -164,9 +189,16 @@ def main() -> None:
                 model = FrankensteinTTSv2(cfg).to(device)
             _load_state_with_vocab_expand(model, ck["model"])
             step = int(ck.get("step", 0))
-            best_val = float(ck.get("best_val", float("inf")))
             resume_opt_state = ck.get("optimizer")
-            print(f"[v2 RESUME] Продолжаем с {cand.name} (step={step}, best_val={best_val:.4f})")
+            resume_sched_state = ck.get("lr_scheduler")
+            resume_guard_state = ck.get("overfit_guard")
+            resume_ema_state = ck.get("ema")
+            if ck.get("best_val_metric") == "val/cfm" and "best_val" in ck:
+                legacy_best_val = float(ck["best_val"])
+            print(
+                f"[v2 RESUME] Продолжаем с {cand.name} (step={step}, "
+                f"metric={ck.get('best_val_metric', 'legacy')}, best_val={ck.get('best_val', float('inf')):.4f})"
+            )
 
     train_ds = FrankensteinV2Dataset(data_root / "train_manifest.jsonl", data_root, cfg)
     val_mf = data_root / "val_manifest.jsonl"
@@ -198,6 +230,10 @@ def main() -> None:
         else None
     )
 
+    batches_per_epoch = compute_batches_per_epoch(len(train_ds), args.batch_size, drop_last=False)
+    max_steps, target_epochs = resolve_max_steps(args.max_steps, args.max_epochs, batches_per_epoch, label="v2")
+    eff_warmup = min(args.warmup_steps, max(0, max_steps // 4)) if args.warmup_steps >= max_steps else max(0, args.warmup_steps)
+
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
     if resume_opt_state is not None:
@@ -206,6 +242,36 @@ def main() -> None:
         except Exception:
             pass
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    lr_sched = SmartLRScheduler(
+        base_lr=args.lr,
+        mode=args.lr_scheduler,
+        max_steps=max_steps,
+        batches_per_epoch=batches_per_epoch,
+        warmup_steps=eff_warmup,
+        min_lr=args.min_lr,
+        patience=args.lr_patience,
+        factor=args.lr_factor,
+    )
+    lr_sched.load_state_dict(resume_sched_state)
+
+    guard = OverfitGuard(
+        metric_name="val/cfm",
+        patience=args.early_stop_patience,
+        gap_warn_pct=args.overfit_gap_pct,
+    )
+    if resume_guard_state is not None:
+        guard.load_state_dict(resume_guard_state)
+    elif legacy_best_val is not None:
+        guard.best_val = legacy_best_val
+
+    ema: Optional[ModelEMA] = (
+        ModelEMA(model, decay=args.ema_decay, trainable_only=bool(args.finetune_lora))
+        if float(args.ema_decay) > 0.0
+        else None
+    )
+    if ema is not None and resume_ema_state is not None:
+        ema.load_state_dict(resume_ema_state, model=model)
 
     tb = None
     try:
@@ -216,16 +282,22 @@ def main() -> None:
 
     print(
         f"[v2 START] model={args.model_name} | profile={cfg.audio_profile} "
-        f"({cfg.sample_rate} Гц, {cfg.n_mels} mel) | samples={len(train_ds)} | device={device.type}"
+        f"({cfg.sample_rate} Гц, {cfg.n_mels} mel) | samples={len(train_ds)} "
+        f"({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
+        f"lr={args.lr:.2e} ({lr_sched.mode}, warmup={eff_warmup}) | "
+        f"early_stop={guard.patience} | ema={args.ema_decay if ema else 0.0} | device={device.type}"
     )
 
-    def _build_payload(include_opt: bool) -> Dict:
+    def _build_payload(include_opt: bool, is_ema_weights: bool = False) -> Dict:
         payload = {
             "version": 2,
             "engine": "frankenstein_v2_finetune" if args.finetune_lora else "frankenstein_v2",
             "model_name": args.model_name,
             "step": step,
-            "best_val": best_val,
+            "epoch": round(step_to_epoch(step, batches_per_epoch), 3),
+            "best_val": guard.best_val,
+            "best_val_metric": "val/cfm",
+            "is_ema": bool(is_ema_weights),
             "config": asdict(cfg),
             "active_speakers": active_speakers,
             "finetune_speaker_id": int(args.target_speaker_id) if args.finetune_lora else None,
@@ -235,105 +307,167 @@ def main() -> None:
         }
         if include_opt:
             payload["optimizer"] = optimizer.state_dict()
+            payload["lr_scheduler"] = lr_sched.state_dict()
+            payload["overfit_guard"] = guard.state_dict()
+            if ema is not None:
+                payload["ema"] = ema.state_dict()
         return payload
 
+    early_stopped = False
+    last_saved_step = step
     model.train()
-    while step < args.max_steps:
-        for batch in train_loader:
-            if step >= args.max_steps:
-                break
-            cur_lr = _compute_lr(args.lr, step, args.max_steps, args.warmup_steps)
-            for pg in optimizer.param_groups:
-                pg["lr"] = cur_lr
+    try:
+        while step < max_steps and not early_stopped:
+            for batch in train_loader:
+                if step >= max_steps or early_stopped:
+                    break
+                cur_lr = lr_sched.apply(optimizer, step)
 
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model.forward_train(**batch)
-                loss = out["loss"]
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    out = model.forward_train(**batch)
+                    loss = out["loss"]
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable_params, 2.0)
-            scaler.step(optimizer)
-            scaler.update()
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable_params, 2.0)
+                scaler.step(optimizer)
+                scaler.update()
 
-            step += 1
+                if ema is not None:
+                    ema.update(model)
 
-            if step % 50 == 0 or step == 1 or step == args.max_steps:
-                print(
-                    f"[v2 {args.model_name} | шаг {step:06d}/{args.max_steps}] "
-                    f"loss={float(loss.item()):.4f} | cfm={float(out['cfm'].item()):.4f} | "
-                    f"dur={float(out['dur'].item()):.4f} | lr={cur_lr:.2e}"
-                )
-                if tb is not None:
-                    tb.add_scalar("train/loss", float(loss.item()), step)
-                    tb.add_scalar("train/cfm", float(out["cfm"].item()), step)
-                    tb.add_scalar("train/dur", float(out["dur"].item()), step)
-                    tb.add_scalar("train/style_grl", float(out["style_grl"].item()), step)
-                    tb.add_scalar("train/lr", cur_lr, step)
+                cfm_val = float(out["cfm"].item())
+                guard.record_train(cfm_val)
+                step += 1
 
-            if val_loader is not None and (step % args.eval_every == 0 or step == args.max_steps):
-                v_loss = _evaluate(model, val_loader, device, use_amp)
-                tag = ""
-                if v_loss < best_val:
-                    best_val = v_loss
-                    _atomic_save(_build_payload(include_opt=False), ckpt_dir / "best_val.pt")
-                    tag = " [NEW BEST -> best_val.pt]"
-                print(f"[v2 VAL | шаг {step:06d}] val_loss={v_loss:.4f} (best={best_val:.4f}){tag}")
-                if tb is not None:
-                    tb.add_scalar("val/loss", v_loss, step)
-                try:
-                    vb0 = next(iter(val_loader))
-                    t_len0 = int(vb0["mel_lengths"][0].item())
-                    p_len0 = int(vb0["text_lengths"][0].item())
-                    model.eval()
-                    with torch.no_grad():
-                        p0 = vb0["phoneme_ids"][:1, :p_len0].to(device)
-                        l0 = vb0["lang_ids"][:1, :p_len0].to(device)
-                        sid0 = int(vb0["speaker_ids"][0].item())
-                        ref0 = vb0["target_mel"][:1, :, :t_len0].to(device)
-                        inf0 = model.infer(
-                            p0,
-                            lang_ids=l0,
-                            speaker_id=sid0,
-                            ref_mel=ref0,
-                            n_timesteps=12,
-                        )
-                    target_np = vb0["target_mel"][0, :, :t_len0].cpu().numpy()
-                    pred_np = inf0["mel"][0].cpu().numpy()
-                    attn_np = inf0["attn"][0].cpu().numpy()
-                    if save_mel_attn_preview is not None:
-                        save_mel_attn_preview(
-                            ckpt_dir / "previews" / f"step_{step:06d}.png",
-                            target_np,
-                            pred_np,
-                            attn_np,
-                            0,
-                            step,
-                            title_prefix=f"v2 spk{sid0}",
-                            tb_writer=tb,
-                            tb_tag="val/mel_and_attn",
-                        )
+                if step % 50 == 0 or step == 1 or step == max_steps:
+                    ep_f = step_to_epoch(step, batches_per_epoch)
+                    pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                    print(
+                        f"[v2 {args.model_name} | {pos_s}] "
+                        f"loss={float(loss.item()):.4f} | cfm={cfm_val:.4f} | "
+                        f"dur={float(out['dur'].item()):.4f} | lr={cur_lr:.2e}"
+                    )
                     if tb is not None:
-                        if attn_np.ndim == 2:
-                            tb.add_image("val/attn", attn_np[None, :, :], step)
-                        if mel_to_wav_griffin_lim is not None:
-                            wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
-                            tb.add_audio("val/sample_audio", wav_p[None, :], step, sample_rate=cfg.sample_rate)
-                except Exception as exc:
-                    print(f"[v2 VAL preview warn] {exc}")
-                finally:
-                    model.train()
+                        tb.add_scalar("train/loss", float(loss.item()), step)
+                        tb.add_scalar("train/cfm", cfm_val, step)
+                        tb.add_scalar("train/dur", float(out["dur"].item()), step)
+                        tb.add_scalar("train/prior", float(out["prior"].item()), step)
+                        tb.add_scalar("train/f0", float(out["f0"].item()), step)
+                        tb.add_scalar("train/style_grl", float(out["style_grl"].item()), step)
+                        tb.add_scalar("train/lr", cur_lr, step)
+                        tb.add_scalar("train/epoch", ep_f, step)
 
-            if step % args.save_every == 0 or step == args.max_steps:
-                _atomic_save(_build_payload(include_opt=True), ckpt_dir / "latest.pt")
-                _atomic_save(_build_payload(include_opt=False), ckpt_dir / f"step_{step:06d}.pt")
+                if val_loader is not None and (step % args.eval_every == 0 or step == max_steps):
+                    ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                    with ema_ctx:
+                        v_metrics = _evaluate(model, val_loader, device, use_amp)
+                        val_cfm = v_metrics["cfm"]
+                        res = guard.check_eval(val_cfm, step=step, min_step=eff_warmup)
+                        reduced, old_lr, new_lr = lr_sched.step_plateau(val_cfm, step=step, min_step=eff_warmup)
+
+                        tag = ""
+                        if res["is_best"]:
+                            _atomic_save(
+                                _build_payload(include_opt=False, is_ema_weights=(ema is not None)),
+                                ckpt_dir / "best_val.pt",
+                            )
+                            tag = " [NEW BEST -> best_val.pt]"
+
+                        pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs)
+                        print(
+                            f"[v2 VAL | {pos_s}] val_cfm={val_cfm:.4f} (best={guard.best_val:.4f}) | "
+                            f"val_dur={v_metrics['dur']:.4f} | val_loss={v_metrics['loss']:.4f} | "
+                            f"val_f0={v_metrics['f0']:.4f} | bad={res['bad_evals']}/{guard.patience or 'off'}{tag}"
+                        )
+                        if res["gap_warning"]:
+                            print(res["gap_warning"])
+                        if reduced:
+                            print(
+                                f"[v2 LR PLATEAU] val/cfm не улучшался -> снижаем lr: "
+                                f"{old_lr:.2e} -> {new_lr:.2e}"
+                            )
+
+                        if tb is not None:
+                            tb.add_scalar("val/loss", v_metrics["loss"], step)
+                            tb.add_scalar("val/cfm", val_cfm, step)
+                            tb.add_scalar("val/dur", v_metrics["dur"], step)
+                            tb.add_scalar("val/prior", v_metrics["prior"], step)
+                            tb.add_scalar("val/f0", v_metrics["f0"], step)
+                            tb.add_scalar("val/style_grl", v_metrics["style_grl"], step)
+                            tb.add_scalar("val/overfit_gap_pct", float(res["gap_pct"]), step)
+
+                        try:
+                            vb0 = next(iter(val_loader))
+                            t_len0 = int(vb0["mel_lengths"][0].item())
+                            p_len0 = int(vb0["text_lengths"][0].item())
+                            model.eval()
+                            with torch.no_grad():
+                                p0 = vb0["phoneme_ids"][:1, :p_len0].to(device)
+                                l0 = vb0["lang_ids"][:1, :p_len0].to(device)
+                                sid_t = vb0.get("speaker_id", vb0.get("speaker_ids"))
+                                sid0 = int(sid_t[0].item()) if sid_t is not None else 0
+                                ref0 = vb0["target_mel"][:1, :, :t_len0].to(device)
+                                inf0 = model.infer(
+                                    p0,
+                                    lang_ids=l0,
+                                    speaker_id=sid0,
+                                    ref_mel=ref0,
+                                    n_timesteps=12,
+                                )
+                            target_np = vb0["target_mel"][0, :, :t_len0].cpu().numpy()
+                            pred_np = inf0["mel"][0].cpu().numpy()
+                            attn_np = inf0["attn"][0].cpu().numpy()
+                            if save_mel_attn_preview is not None:
+                                save_mel_attn_preview(
+                                    ckpt_dir / "previews" / f"step_{step:06d}.png",
+                                    target_np,
+                                    pred_np,
+                                    attn_np,
+                                    0,
+                                    step,
+                                    title_prefix=f"v2 spk{sid0}",
+                                    tb_writer=tb,
+                                    tb_tag="val/mel_and_attn",
+                                )
+                            if tb is not None:
+                                if attn_np.ndim == 2:
+                                    tb.add_image("val/attn", attn_np[None, :, :], step)
+                                if mel_to_wav_griffin_lim is not None:
+                                    wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
+                                    tb.add_audio("val/sample_audio", wav_p[None, :], step, sample_rate=cfg.sample_rate)
+                        except Exception as exc:
+                            print(f"[v2 VAL preview warn] {exc}")
+                        finally:
+                            model.train()
+
+                    if res["should_stop"]:
+                        print(res["stop_reason"])
+                        early_stopped = True
+
+                if step % args.save_every == 0 or step == max_steps or early_stopped:
+                    _atomic_save(_build_payload(include_opt=True, is_ema_weights=False), ckpt_dir / "latest.pt")
+                    if step % args.save_every == 0 or step == max_steps:
+                        ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                        with ema_ctx:
+                            _atomic_save(
+                                _build_payload(include_opt=False, is_ema_weights=(ema is not None)),
+                                ckpt_dir / f"step_{step:06d}.pt",
+                            )
+                    last_saved_step = step
+    except KeyboardInterrupt:
+        print(f"\n[v2 ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt перед выходом...")
+        if step != last_saved_step:
+            _atomic_save(_build_payload(include_opt=True, is_ema_weights=False), ckpt_dir / "latest.pt")
 
     if tb is not None:
         tb.close()
-    print(f"[v2 DONE] Обучение завершено на шаге {step}. Чекпоинты в {ckpt_dir}")
+    ep_final = step_to_epoch(step, batches_per_epoch)
+    reason = " (early stopping)" if early_stopped else ""
+    print(f"[v2 DONE] Обучение завершено на шаге {step} (эпоха {ep_final:.2f}){reason}. Чекпоинты в {ckpt_dir}")
 
 
 if __name__ == "__main__":

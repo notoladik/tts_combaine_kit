@@ -8,10 +8,13 @@ finetune_new_voice.py — Автоматическое дообучение но
 - сам берёт только свежезагруженный пользователем `.zip` (`latest_uploaded_manifest.jsonl`), не смешивая с базой;
 - сам определяет пол/высоту нового голоса по медианному F0 (<165 Гц -> мужской донор 0, >=165 Гц -> женский донор 3);
 - сам выбирает первый свободный слот (5, 6, 7...) или продолжает недоученный слот того же голоса при обрыве Colab;
+- поддерживает подсчёт эпох (`--max-epochs`), умный `ReduceLROnPlateau` по `val/mel_l1`, раздельные `val/mel_l1` и `val/dur`,
+  контроль разрыва и автоостановку (`--early-stop-patience`), опциональный EMA;
 - сохраняет человеческое название модели (`finetune_<имя>_spk<N>.pt`) и регистрирует её в `last_active_run.json`.
 """
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -20,7 +23,7 @@ import shutil
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -32,6 +35,16 @@ from .model import FrankensteinTTS
 from .vocoder_bridge import mel_to_wav_griffin_lim, resolve_remote_or_local_file
 from museum_harness.model_registry import register_active_run, sanitize_model_name
 from museum_harness.spec_plots import save_mel_attn_preview
+from museum_harness.train_utils import (
+    ModelEMA,
+    OverfitGuard,
+    SmartLRScheduler,
+    compute_batches_per_epoch,
+    format_step_epoch,
+    resolve_auto_warmup_steps,
+    resolve_max_steps,
+    step_to_epoch,
+)
 
 
 def _is_auto(val: Optional[str]) -> bool:
@@ -159,10 +172,20 @@ def main():
     ap.add_argument("--target-speaker-id", default="auto", help="Целевой слот (5..63) или 'auto'")
     ap.add_argument("--init-from", default="auto", help="Донор тембра (0..4) или 'auto' по высоте голоса")
     ap.add_argument("--steps", type=int, default=4000)
+    ap.add_argument("--max-epochs", type=float, default=0.0, help="Целевое число эпох (>0 переопределяет --steps)")
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr-scheduler", default="plateau", choices=["plateau", "cosine", "constant"])
+    ap.add_argument("--lr-warmup-steps", type=int, default=-1, help="Разогрев LR в шагах (-1 = авто 5%%, 0 = выкл)")
+    ap.add_argument("--lr-patience", type=int, default=2, help="Сколько валидаций ждать до сброса LR (plateau)")
+    ap.add_argument("--lr-factor", type=float, default=0.5, help="Множитель снижения LR на плато")
+    ap.add_argument("--min-lr", type=float, default=0.0, help="Нижний предел LR (0 = авто 5%% от стартового)")
+    ap.add_argument("--early-stop-patience", type=int, default=5,
+                    help="Автоостановка по val/mel_l1 после N проверок без рекорда (0 = выкл)")
+    ap.add_argument("--overfit-gap-pct", type=float, default=15.0, help="Порог предупреждения о росте val от рекорда (%%)")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="Опциональный EMA-сглаживатель весов (0 = выкл)")
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
     args = ap.parse_args()
 
@@ -203,12 +226,12 @@ def main():
             resume_pt = Path(args.out_ckpt)
         elif target_slot is not None:
             for pt, sid, vname, st in existing_ft:
-                if sid == target_slot and (not vname or vname == model_name) and st < args.steps:
+                if sid == target_slot and (not vname or vname == model_name) and (args.max_epochs > 0 or st < args.steps):
                     resume_pt = pt
                     break
         else:
             for pt, sid, vname, st in existing_ft:
-                if vname == model_name and st < args.steps:
+                if vname == model_name and (args.max_epochs > 0 or st < args.steps):
                     resume_pt = pt
                     target_slot = sid
                     break
@@ -314,7 +337,11 @@ def main():
             print(f"[VAL SPLIT] Для автоотлова перетрена отложено {len(val_rows)} фраз из {len(train_rows) + len(val_rows)}.")
 
     best_p = out_p.with_name(f"{out_p.stem}_best_val.pt")
-    best_val_loss = float(ckpt.get("best_val_loss", float("inf"))) if resuming else float("inf")
+    batches_per_epoch = compute_batches_per_epoch(len(ds), args.batch_size, drop_last=False)
+    max_steps, target_epochs = resolve_max_steps(args.steps, args.max_epochs, batches_per_epoch, label="finetune")
+    lr_warmup = resolve_auto_warmup_steps(args.lr_warmup_steps, max_steps, is_finetune=True)
+    if lr_warmup >= max_steps:
+        lr_warmup = max(0, max_steps // 4)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.8, 0.99), weight_decay=0.01)
@@ -324,6 +351,42 @@ def main():
             optimizer.load_state_dict(ckpt["optimizer"])
         except Exception:
             pass
+
+    lr_sched = SmartLRScheduler(
+        base_lr=args.lr,
+        mode=args.lr_scheduler,
+        max_steps=max_steps,
+        batches_per_epoch=batches_per_epoch,
+        warmup_steps=lr_warmup,
+        min_lr=args.min_lr,
+        patience=args.lr_patience,
+        factor=args.lr_factor,
+    )
+    if resuming:
+        lr_sched.load_state_dict(ckpt.get("lr_scheduler"))
+
+    guard = OverfitGuard(
+        metric_name="val/mel_l1",
+        patience=args.early_stop_patience,
+        gap_warn_pct=args.overfit_gap_pct,
+    )
+    if resuming:
+        if ckpt.get("overfit_guard") is not None:
+            guard.load_state_dict(ckpt.get("overfit_guard"))
+        elif ckpt.get("best_val_metric") == "val/mel_l1" and "best_val_loss" in ckpt:
+            guard.best_val = float(ckpt["best_val_loss"])
+
+    ema: Optional[ModelEMA] = (
+        ModelEMA(model, decay=args.ema_decay, trainable_only=True) if float(args.ema_decay) > 0.0 else None
+    )
+    if ema is not None and resuming and ckpt.get("ema") is not None:
+        ema.load_state_dict(ckpt.get("ema"), model=model)
+
+    print(
+        f"[finetune CONFIG] train={len(ds)} ({batches_per_epoch} батч/эп, цель={max_steps} шаг / {target_epochs:.1f} эп) | "
+        f"lr={args.lr:.2e} ({lr_sched.mode}, warmup={lr_warmup}) | "
+        f"early_stop={guard.patience} | ema={args.ema_decay if ema else 0.0}"
+    )
 
     tb = None
     try:
@@ -343,22 +406,29 @@ def main():
         extra={"donor_speaker_id": donor_slot, "median_f0_hz": round(median_f0, 1)},
     )
 
-    def _write_pt(dest_path: Path, include_optimizer: bool = True):
+    def _write_pt(dest_path: Path, include_optimizer: bool = True, is_ema_weights: bool = False):
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "step": step,
+            "epoch": round(step_to_epoch(step, batches_per_epoch), 3),
             "engine": "frankenstein_finetune",
             "model_name": model_name,
             "finetune_voice_name": model_name,
             "finetune_speaker_id": target_slot,
             "donor_speaker_id": donor_slot,
             "active_speakers": active_now,
-            "best_val_loss": best_val_loss,
+            "best_val_loss": guard.best_val,
+            "best_val_metric": "val/mel_l1",
+            "is_ema": bool(is_ema_weights),
             "config": asdict(model.cfg),
             "model": model.state_dict(),
         }
         if include_optimizer:
             payload["optimizer"] = optimizer.state_dict()
+            payload["lr_scheduler"] = lr_sched.state_dict()
+            payload["overfit_guard"] = guard.state_dict()
+            if ema is not None:
+                payload["ema"] = ema.state_dict()
         fd, local_tmp = tempfile.mkstemp(suffix=".pt.tmp")
         os.close(fd)
         try:
@@ -370,10 +440,12 @@ def main():
             Path(local_tmp).unlink(missing_ok=True)
 
     def _save(save_step_copy: bool = True):
-        _write_pt(out_p, include_optimizer=True)
+        _write_pt(out_p, include_optimizer=True, is_ema_weights=False)
         if save_step_copy and step > 0:
             step_p = out_p.with_name(f"{out_p.stem}_step_{step:06d}.pt")
-            _write_pt(step_p, include_optimizer=False)
+            ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+            with ema_ctx:
+                _write_pt(step_p, include_optimizer=False, is_ema_weights=(ema is not None))
         primary_ref = best_p if best_p.is_file() else out_p
         register_active_run(
             drive_dir=drive_dir,
@@ -382,7 +454,11 @@ def main():
             run_dir=out_p.parent,
             primary_ckpt=primary_ref,
             speaker_id=target_slot,
-            extra={"step": step, "donor_speaker_id": donor_slot, "best_val_loss": None if best_val_loss == float("inf") else round(best_val_loss, 4)},
+            extra={
+                "step": step,
+                "donor_speaker_id": donor_slot,
+                "best_val_loss": None if guard.best_val == float("inf") else round(guard.best_val, 4),
+            },
         )
 
     loader = DataLoader(ds, batch_size=min(args.batch_size, max(1, len(ds))), shuffle=True, collate_fn=collate_tts_batch)
@@ -391,84 +467,145 @@ def main():
         if val_ds is not None
         else None
     )
-    while step < args.steps:
-        for batch in loader:
-            if step >= args.steps:
-                break
-            model.train()
-            batch = {k: v.to(device) for k, v in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                out = model.forward_train(**batch, use_flow=True)
-                loss = out["loss"]
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable, 5.0)
-            scaler.step(optimizer)
-            scaler.update()
-            step += 1
 
-            if step % 50 == 0:
-                print(f"[finetune \"{model_name}\" spk=#{target_slot} | шаг {step:05d}/{args.steps}] loss={float(loss):.4f}")
-                if tb:
-                    tb.add_scalar("finetune/loss", float(loss), step)
-            if step % args.eval_every == 0:
-                pred_mel_np = out["pred_mel"][0].detach().float().cpu().numpy()
-                tgt_mel_np = batch["target_mel"][0].detach().float().cpu().numpy()
-                attn_np = out["attn"][0].detach().float().cpu().numpy()
-                save_mel_attn_preview(
-                    out_p.parent / "previews" / f"finetune_{model_name}_spk{target_slot}_step_{step:06d}.png",
-                    tgt_mel_np,
-                    pred_mel_np,
-                    attn_np,
-                    model.retro_cutoff_bin,
-                    step,
-                    title_prefix=f"finetune {model_name} (#{target_slot})",
-                    tb_writer=tb,
-                    tb_tag="finetune/mel_and_attn",
-                )
-                if val_loader is not None:
-                    model.eval()
-                    val_losses = []
-                    with torch.no_grad():
-                        for vb in val_loader:
-                            vb = {k: v.to(device) for k, v in vb.items()}
-                            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                                v_out = model.forward_train(**vb, use_flow=True)
-                            val_losses.append(float(v_out["loss"]))
-                    model.train()
-                    if val_losses:
-                        cur_val = float(np.mean(val_losses))
-                        is_best = cur_val < best_val_loss
-                        if is_best:
-                            best_val_loss = cur_val
-                            _write_pt(best_p, include_optimizer=True)
-                            register_active_run(
-                                drive_dir=drive_dir,
-                                engine="frankenstein_finetune",
-                                model_name=model_name,
-                                run_dir=out_p.parent,
-                                primary_ckpt=best_p,
-                                speaker_id=target_slot,
-                                extra={"step": step, "donor_speaker_id": donor_slot, "best_val_loss": round(best_val_loss, 4)},
-                            )
-                        mark = " [NEW BEST -> _best_val.pt]" if is_best else ""
-                        print(f"[finetune VAL \"{model_name}\" spk=#{target_slot} | шаг {step:05d}] val_loss={cur_val:.4f} (best={best_val_loss:.4f}){mark}")
-                        if tb:
-                            tb.add_scalar("finetune/val_loss", cur_val, step)
-                if tb:
-                    try:
-                        wav_p = mel_to_wav_griffin_lim(pred_mel_np, model.cfg, n_iter=24)
-                        tb.add_audio("finetune/sample_audio", wav_p[None, :], step, sample_rate=model.cfg.sample_rate)
-                    except Exception:
-                        pass
-            if step % args.save_every == 0:
-                _save(save_step_copy=True)
+    early_stopped = False
+    try:
+        while step < max_steps and not early_stopped:
+            for batch in loader:
+                if step >= max_steps or early_stopped:
+                    break
+                cur_lr = lr_sched.apply(optimizer, step)
+                model.train()
+                batch = {k: v.to(device) for k, v in batch.items()}
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                    out = model.forward_train(**batch, use_flow=True)
+                    loss = out["loss"]
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable, 5.0)
+                scaler.step(optimizer)
+                scaler.update()
+
+                if ema is not None:
+                    ema.update(model)
+
+                mel_post_val = float(out["mel_post"])
+                guard.record_train(mel_post_val)
+                step += 1
+
+                if step % 50 == 0 or step == 1 or step == max_steps:
+                    ep_f = step_to_epoch(step, batches_per_epoch)
+                    pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs, width=5)
+                    print(
+                        f"[finetune \"{model_name}\" spk=#{target_slot} | {pos_s}] "
+                        f"loss={float(loss):.4f} | mel={mel_post_val:.4f} | dur={float(out['dur']):.4f} | lr={cur_lr:.2e}"
+                    )
+                    if tb:
+                        tb.add_scalar("finetune/loss", float(loss), step)
+                        tb.add_scalar("finetune/mel_post", mel_post_val, step)
+                        tb.add_scalar("finetune/dur", float(out["dur"]), step)
+                        tb.add_scalar("finetune/lr", cur_lr, step)
+                        tb.add_scalar("finetune/epoch", ep_f, step)
+                        tb.add_scalar("train/lr", cur_lr, step)
+                        tb.add_scalar("train/epoch", ep_f, step)
+
+                if step % args.eval_every == 0 or step == max_steps:
+                    pred_mel_np = out["pred_mel"][0].detach().float().cpu().numpy()
+                    tgt_mel_np = batch["target_mel"][0].detach().float().cpu().numpy()
+                    attn_np = out["attn"][0].detach().float().cpu().numpy()
+                    save_mel_attn_preview(
+                        out_p.parent / "previews" / f"finetune_{model_name}_spk{target_slot}_step_{step:06d}.png",
+                        tgt_mel_np,
+                        pred_mel_np,
+                        attn_np,
+                        model.retro_cutoff_bin,
+                        step,
+                        title_prefix=f"finetune {model_name} (#{target_slot})",
+                        tb_writer=tb,
+                        tb_tag="finetune/mel_and_attn",
+                    )
+                    if val_loader is not None:
+                        ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                        with ema_ctx:
+                            model.eval()
+                            val_losses, val_mels, val_durs, val_f0s, val_flows = [], [], [], [], []
+                            with torch.no_grad():
+                                for vb in val_loader:
+                                    vb = {k: v.to(device) for k, v in vb.items()}
+                                    with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+                                        v_out = model.forward_train(**vb, use_flow=True)
+                                    val_losses.append(float(v_out["loss"]))
+                                    val_mels.append(float(v_out["mel_post"]))
+                                    val_durs.append(float(v_out["dur"]))
+                                    val_f0s.append(float(v_out["f0"]))
+                                    val_flows.append(float(v_out["flow"]))
+                            model.train()
+                            if val_mels:
+                                cur_val_loss = float(np.mean(val_losses))
+                                cur_val_mel = float(np.mean(val_mels))
+                                cur_val_dur = float(np.mean(val_durs))
+                                cur_val_f0 = float(np.mean(val_f0s))
+                                cur_val_flow = float(np.mean(val_flows))
+
+                                res = guard.check_eval(cur_val_mel, step=step, min_step=lr_warmup)
+                                reduced, old_lr, new_lr = lr_sched.step_plateau(cur_val_mel, step=step, min_step=lr_warmup)
+                                is_best = bool(res["is_best"])
+                                if is_best:
+                                    _write_pt(best_p, include_optimizer=False, is_ema_weights=(ema is not None))
+                                    register_active_run(
+                                        drive_dir=drive_dir,
+                                        engine="frankenstein_finetune",
+                                        model_name=model_name,
+                                        run_dir=out_p.parent,
+                                        primary_ckpt=best_p,
+                                        speaker_id=target_slot,
+                                        extra={"step": step, "donor_speaker_id": donor_slot, "best_val_loss": round(guard.best_val, 4)},
+                                    )
+                                pos_s = format_step_epoch(step, max_steps, batches_per_epoch, args.max_epochs, width=5)
+                                mark = " [NEW BEST -> _best_val.pt]" if is_best else ""
+                                print(
+                                    f"[finetune VAL \"{model_name}\" spk=#{target_slot} | {pos_s}] "
+                                    f"val_mel_l1={cur_val_mel:.4f} (best={guard.best_val:.4f}) | "
+                                    f"val_dur={cur_val_dur:.4f} | val_loss={cur_val_loss:.4f} | "
+                                    f"bad={res['bad_evals']}/{guard.patience or 'off'}{mark}"
+                                )
+                                if res["gap_warning"]:
+                                    print(res["gap_warning"])
+                                if reduced:
+                                    print(
+                                        f"[finetune LR PLATEAU] val/mel_l1 не улучшался -> снижаем lr: "
+                                        f"{old_lr:.2e} -> {new_lr:.2e}"
+                                    )
+                                if tb:
+                                    tb.add_scalar("finetune/val_loss", cur_val_loss, step)
+                                    tb.add_scalar("val/loss", cur_val_loss, step)
+                                    tb.add_scalar("val/mel_l1", cur_val_mel, step)
+                                    tb.add_scalar("val/mel_post", cur_val_mel, step)
+                                    tb.add_scalar("val/dur", cur_val_dur, step)
+                                    tb.add_scalar("val/f0", cur_val_f0, step)
+                                    tb.add_scalar("val/flow", cur_val_flow, step)
+                                    tb.add_scalar("val/overfit_gap_pct", float(res["gap_pct"]), step)
+                                if res["should_stop"]:
+                                    print(res["stop_reason"])
+                                    early_stopped = True
+                    if tb:
+                        try:
+                            wav_p = mel_to_wav_griffin_lim(pred_mel_np, model.cfg, n_iter=24)
+                            tb.add_audio("finetune/sample_audio", wav_p[None, :], step, sample_rate=model.cfg.sample_rate)
+                        except Exception:
+                            pass
+                if step % args.save_every == 0:
+                    _save(save_step_copy=True)
+    except KeyboardInterrupt:
+        print(f"\n[finetune ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем чекпоинт перед выходом...")
 
     _save(save_step_copy=False)
     if tb:
         tb.close()
-    print(f"[ГОТОВО] Голос \"{model_name}\" записан в слот #{target_slot} -> {out_p}")
+    ep_final = step_to_epoch(step, batches_per_epoch)
+    reason = " (early stopping)" if early_stopped else ""
+    print(f"[ГОТОВО] Голос \"{model_name}\" записан в слот #{target_slot} на шаге {step} (эпоха {ep_final:.2f}){reason} -> {out_p}")
 
 
 if __name__ == "__main__":
