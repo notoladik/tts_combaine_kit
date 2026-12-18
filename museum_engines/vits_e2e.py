@@ -659,6 +659,7 @@ def main():
                                 tb.add_audio("val/sample_audio", inf["wav"][0:1].cpu(), step, sample_rate=cfg.sample_rate)
                             except Exception:
                                 pass
+                            tb.flush()
 
                     if res["should_stop"]:
                         print(res["stop_reason"])

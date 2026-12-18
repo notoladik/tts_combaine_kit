@@ -356,6 +356,7 @@ def main():
                         if tb:
                             tb.add_scalar("val/mel_l1", mean_mel, step)
                             tb.add_scalar("val/stft", mean_stft, step)
+                            tb.flush()
 
                 if step % args.save_every == 0 or is_best or step == max_steps:
                     _save_vocoder(is_best_flag=is_best)

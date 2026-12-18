@@ -439,6 +439,7 @@ def main() -> None:
                                 if mel_to_wav_griffin_lim is not None:
                                     wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
                                     tb.add_audio("val/sample_audio", wav_p[None, :], step, sample_rate=cfg.sample_rate)
+                                tb.flush()
                         except Exception as exc:
                             print(f"[v2 VAL preview warn] {exc}")
                         finally:

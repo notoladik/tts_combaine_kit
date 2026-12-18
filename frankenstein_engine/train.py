@@ -505,6 +505,7 @@ def main():
                                 tb_writer.add_image("val/attn", attn_np[None, :, :], step)
                             except Exception:
                                 pass
+                            tb_writer.flush()
 
                     if res["should_stop"]:
                         print(res["stop_reason"])

@@ -432,6 +432,7 @@ def main():
                                 tb.add_image("val/attn", attn_np[None, :, :], step)
                             except Exception:
                                 pass
+                            tb.flush()
 
                     if res["should_stop"]:
                         print(res["stop_reason"])

@@ -595,6 +595,7 @@ def main():
                             tb.add_audio("finetune/sample_audio", wav_p[None, :], step, sample_rate=model.cfg.sample_rate)
                         except Exception:
                             pass
+                        tb.flush()
                 if step % args.save_every == 0:
                     _save(save_step_copy=True)
     except KeyboardInterrupt:
