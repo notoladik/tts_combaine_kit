@@ -182,6 +182,8 @@ class FrankensteinTTS(nn.Module):
         pitch_shift_semitones: float = 0.0,
         noise_scale: float = 0.5,
         variation_scale: float = 0.0,
+        rate_scales: Optional[torch.Tensor] = None,
+        pitch_deltas: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Синтез мел-спектрограммы:
@@ -207,7 +209,11 @@ class FrankensteinTTS(nn.Module):
         log_dur, f0_semi, energy = self.variance.predict(h_text, prosody_vec, text_mask)
 
         f0_mod = (f0_semi * pitch_scale + pitch_shift_semitones) * text_mask.squeeze(1)
+        if pitch_deltas is not None:
+            f0_mod = (f0_mod + pitch_deltas.to(device=device, dtype=f0_mod.dtype)) * text_mask.squeeze(1)
         w = (torch.exp(log_dur) - 1.0) * text_mask.squeeze(1) * length_scale
+        if rate_scales is not None:
+            w = w * rate_scales.to(device=device, dtype=w.dtype)
         if variation_scale > 0.0:
             w = w * torch.clamp(1.0 + 0.06 * float(variation_scale) * torch.randn_like(w), min=0.75, max=1.25)
             f0_mod = (f0_mod + 0.35 * float(variation_scale) * torch.randn_like(f0_mod)) * text_mask.squeeze(1)

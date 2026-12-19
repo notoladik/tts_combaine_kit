@@ -81,7 +81,10 @@ def _strip_v2_only_tags(text: str) -> str:
     """Убирает v2-теги (<whisper>, <breath/>, <en>, <ipa>) для v1 и музейных движков, чтобы они не читались вслух."""
     if "<" not in text:
         return text
-    out = re.sub(r"<\s*breath\s*/?\s*>", ", ", text, flags=re.IGNORECASE)
+    # Если <breath/> стоит сразу после знака препинания (например «Привет! <breath/>»),
+    # не плодим двойную пунктуацию («Привет! ,»), чтобы не вставлять лишнюю паузу.
+    out = re.sub(r"([.!?,;:\-—–])\s*<\s*breath\s*/?\s*>", r"\1 ", text, flags=re.IGNORECASE)
+    out = re.sub(r"<\s*breath\s*/?\s*>", ", ", out, flags=re.IGNORECASE)
     out = _V2_ONLY_TAG_RE.sub("", out)
     return re.sub(r"\s{2,}", " ", out).strip()
 
@@ -466,14 +469,101 @@ def split_long_text_smart(raw_text: str, max_chars: int = 180) -> List[Tuple[str
     return merged
 
 
+def _trim_wav_edges(
+    wav: np.ndarray,
+    sr: int,
+    trim_left: bool = True,
+    trim_right: bool = True,
+    margin_ms: float = 16.0,
+    thr_db: float = -38.0,
+) -> np.ndarray:
+    """
+    Аккуратно обрезает мёртвую краевую тишину на внутренних стыках сегментов
+    (оставляя естественный запас ~16 мс, чтобы не срезать придыхания и взрывные согласные).
+    """
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.size == 0 or (not trim_left and not trim_right):
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-5:
+        return arr
+    thr = max(1e-4, peak * (10.0 ** (thr_db / 20.0)))
+    active = np.where(np.abs(arr) > thr)[0]
+    if active.size == 0:
+        return arr
+    margin = int(round(sr * max(0.0, margin_ms) / 1000.0))
+    start = max(0, int(active[0]) - margin) if trim_left else 0
+    end = min(arr.size, int(active[-1]) + 1 + margin) if trim_right else arr.size
+    if end <= start:
+        return arr
+    return arr[start:end].copy()
+
+
+def _build_v1_inline_prosody(
+    speech_segs: List[Dict[str, Any]],
+    auto_stress: bool,
+    base_length_scale: float,
+    base_pitch_shift: float,
+) -> Tuple[str, List[int], List[int], List[float], List[float], str]:
+    """
+    Собирает непрерывную последовательность фонем для v1 с пофонемными rate_scales / pitch_deltas
+    из тегов *слово* и <prosody>, чтобы v1 синтезировал всю фразу ОДНИМ прогоном без обрывов!
+    """
+    from frankenstein_engine.config import BOS_ID, EOS_ID, SYMBOL_TO_ID
+
+    space_id = SYMBOL_TO_ID[" "]
+    base_ls = max(0.1, float(base_length_scale))
+    base_ps = float(base_pitch_shift)
+
+    pids: List[int] = [BOS_ID]
+    lids: List[int] = [0]
+    r_scales: List[float] = [1.0]
+    p_deltas: List[float] = [0.0]
+    phon_parts: List[str] = []
+    stressed_parts: List[str] = []
+
+    for idx, seg in enumerate(speech_segs):
+        raw_s = str(seg.get("text") or "").strip()
+        if not raw_s:
+            continue
+        t_s = maybe_auto_stress(raw_s) if auto_stress else raw_s
+        stressed_parts.append(t_s)
+        ph_s, seg_p, seg_l = text_to_phonemes_and_ids(t_s)
+        # Снимаем внутренние BOS/EOS, оставляя только содержательные фонемы
+        if len(seg_p) >= 2 and seg_p[0] == BOS_ID and seg_p[-1] == EOS_ID:
+            seg_p = seg_p[1:-1]
+            seg_l = seg_l[1:-1]
+        if not seg_p:
+            continue
+        if len(pids) > 1 and not re.match(r"^[,.\!\?\:\;\-\)]", raw_s):
+            pids.append(space_id)
+            lids.append(0)
+            r_scales.append(1.0)
+            p_deltas.append(0.0)
+        rel_rate = float(seg.get("length_scale", base_ls)) / base_ls
+        rel_pitch = float(seg.get("pitch_shift", base_ps)) - base_ps
+        pids.extend(seg_p)
+        lids.extend(seg_l)
+        r_scales.extend([rel_rate] * len(seg_p))
+        p_deltas.extend([rel_pitch] * len(seg_p))
+        phon_parts.append(ph_s)
+
+    pids.append(EOS_ID)
+    lids.append(0)
+    r_scales.append(1.0)
+    p_deltas.append(0.0)
+    return " ".join(phon_parts), pids, lids, r_scales, p_deltas, " ".join(stressed_parts)
+
+
 def _concat_wav_with_crossfade(
     segments: List[Tuple[np.ndarray, float]],
     sr: int,
     crossfade_ms: float = 20.0,
+    trim_internal_silence: bool = True,
 ) -> np.ndarray:
     """
-    Склеивает список `(wav, pause_after_ms)` с естественными паузами между предложениями
-    и плавным кроссфейдом (20 мс) при стыковке без паузы.
+    Склеивает список `(wav, pause_after_ms)` с естественными паузами между предложениями,
+    обрезкой лишней внутренней краевой тишины моделей и плавным кроссфейдом (20 мс).
     """
     if not segments:
         return np.zeros(int(0.1 * sr), dtype=np.float32)
@@ -483,16 +573,21 @@ def _concat_wav_with_crossfade(
     edge_n = max(1, int(sr * 8.0 / 1000.0))
     cf_n = max(1, int(sr * crossfade_ms / 1000.0))
     out = np.asarray(segments[0][0], dtype=np.float32).copy()
+    if trim_internal_silence:
+        out = _trim_wav_edges(out, sr, trim_left=False, trim_right=True, margin_ms=16.0)
     if out.size > 2 * edge_n:
         out[:edge_n] *= np.linspace(0.0, 1.0, edge_n, dtype=np.float32)
 
-    for idx in range(len(segments) - 1):
+    last_idx = len(segments) - 1
+    for idx in range(last_idx):
         pause_ms = float(segments[idx][1])
         nxt = np.asarray(segments[idx + 1][0], dtype=np.float32).copy()
         if nxt.size == 0:
             continue
+        if trim_internal_silence:
+            nxt = _trim_wav_edges(nxt, sr, trim_left=True, trim_right=(idx + 1 < last_idx), margin_ms=16.0)
         if pause_ms > 15.0:
-            # Мягкий спад/подъём 8 мс + чистая пауза нужной длины
+            # Мягкий спад/подъём 8 мс + чистая пауза нужной длины (без удвоения краевыми полями модели!)
             if out.size > edge_n:
                 out[-edge_n:] *= np.linspace(1.0, 0.0, edge_n, dtype=np.float32)
             if nxt.size > edge_n:
@@ -1108,9 +1203,120 @@ def synth_single_universal(
 
     eng = str(info.get("engine") or "frankenstein")
 
-    # Поддержка мини-SSML (<pause=...>, <prosody rate="..." pitch="...">) для v1 и музейных движков;
-    # для frankenstein_v2 теги (<pause>, <prosody>, <whisper>, <breath/>, *слово*) обрабатываются нативно за один прогон.
-    if eng not in ("frankenstein_v2", "frankenstein_v2_finetune"):
+    # Поддержка мини-SSML (<pause=...>, <prosody rate="..." pitch="...">, *слово*) для v1 и музейных движков:
+    # - для frankenstein_v2 все теги обрабатываются нативно за один прогон;
+    # - для frankenstein v1 (*слово* и <prosody>) теперь ТОЖЕ применяются пофонемно за один слитный прогон
+    #   (режем только на явных <pause=...>), чтобы речь не становилась обрывистой;
+    # - для музейных движков при склейке обрезаем лишнюю внутреннюю краевую тишину + делаем кроссфейд 16 мс.
+    v1_rate_scales_list: Optional[List[float]] = None
+    v1_pitch_deltas_list: Optional[List[float]] = None
+    v1_inline_encoded: Optional[Tuple[str, List[int], List[int], List[float], List[float], str]] = None
+
+    if eng in ("frankenstein", "frankenstein_finetune"):
+        clean_non_v2 = _strip_v2_only_tags(raw_text)
+        ssml_segs = parse_mini_ssml_segments(clean_non_v2, length_scale, pitch_shift_semitones)
+        has_pause = any(s["type"] == "pause" for s in ssml_segs)
+        has_inline_mod = any(
+            s["type"] == "speech" and (
+                abs(s.get("length_scale", length_scale) - length_scale) > 1e-6
+                or abs(s.get("pitch_shift", pitch_shift_semitones) - pitch_shift_semitones) > 1e-6
+            )
+            for s in ssml_segs
+        )
+        if has_pause:
+            # Группируем все подряд идущие речевые сегменты между <pause=...> в единые непрерывные прогоны
+            grouped: List[Tuple[List[Dict[str, Any]], float]] = []
+            cur_grp: List[Dict[str, Any]] = []
+            leading_pause_ms = 0.0
+            for seg in ssml_segs:
+                if seg["type"] == "pause":
+                    if cur_grp:
+                        grouped.append((cur_grp, float(seg["ms"])))
+                        cur_grp = []
+                    elif grouped:
+                        prev_g, prev_p = grouped[-1]
+                        grouped[-1] = (prev_g, prev_p + float(seg["ms"]))
+                    else:
+                        leading_pause_ms += float(seg["ms"])
+                else:
+                    cur_grp.append(seg)
+            if cur_grp:
+                grouped.append((cur_grp, 0.0))
+
+            if grouped:
+                stitched: List[Tuple[np.ndarray, float]] = []
+                stressed_segs: List[str] = []
+                phon_segs: List[str] = []
+                last_res: Optional[Dict[str, Any]] = None
+                sr_out = cfg.sample_rate
+                effective_weighting = speaker_weighting
+                fixed_recipe = ""
+                for grp_segs, pause_after in grouped:
+                    # Восстанавливаем фрагмент текста с тегами просодии, но уже БЕЗ <pause>
+                    grp_text_parts: List[str] = []
+                    for s in grp_segs:
+                        ls_s = float(s.get("length_scale", length_scale))
+                        ps_s = float(s.get("pitch_shift", pitch_shift_semitones))
+                        if abs(ls_s - length_scale) > 1e-6 or abs(ps_s - pitch_shift_semitones) > 1e-6:
+                            rate_val = max(0.35, min(2.5, float(length_scale) / max(0.1, ls_s)))
+                            dp_val = ps_s - float(pitch_shift_semitones)
+                            grp_text_parts.append(f'<prosody rate="{rate_val:.3f}" pitch="{dp_val:+.2f}">{s["text"]}</prosody>')
+                        else:
+                            grp_text_parts.append(s["text"])
+                    sub_res = synth_single_universal(
+                        raw_text=" ".join(grp_text_parts),
+                        drive_dir=drive_dir,
+                        engine_target=engine_target,
+                        model_select=model_select,
+                        custom_model_source=custom_model_source,
+                        speaker_id=speaker_id,
+                        morph_speaker_b=morph_speaker_b,
+                        morph_alpha=morph_alpha,
+                        speaker_weighting=effective_weighting,
+                        prosody_id=prosody_id,
+                        length_scale=length_scale,
+                        pitch_shift_semitones=pitch_shift_semitones,
+                        noise_scale=noise_scale,
+                        variation_scale=variation_scale,
+                        vocoder_mode=vocoder_mode,
+                        vocoder_source=vocoder_source,
+                        vocoder_config=vocoder_config,
+                        auto_stress=auto_stress,
+                        device=device,
+                        auto_split=False,
+                        _allow_auto_split=False,
+                    )
+                    if sub_res.get("mix_recipe") and not fixed_recipe:
+                        fixed_recipe = sub_res["mix_recipe"]
+                        effective_weighting = fixed_recipe
+                    sr_out = sub_res["sr"]
+                    stitched.append((sub_res["wav"], pause_after))
+                    stressed_segs.append(sub_res.get("stressed", ""))
+                    if sub_res.get("phonemes"):
+                        phon_segs.append(sub_res["phonemes"])
+                    last_res = sub_res
+                full_wav = _concat_wav_with_crossfade(stitched, sr_out, crossfade_ms=16.0, trim_internal_silence=True)
+                if leading_pause_ms > 15.0:
+                    full_wav = np.concatenate([
+                        np.zeros(max(1, int(round(sr_out * leading_pause_ms / 1000.0))), dtype=np.float32),
+                        full_wav,
+                    ])
+                wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, _mel_cfg_for_sr(sr_out, cfg))
+                base_out = dict(last_res or {})
+                base_out.update({
+                    "wav": full_wav,
+                    "sr": sr_out,
+                    "wav_mel": wav_mel,
+                    "pred_mel": None if len(stitched) > 1 else base_out.get("pred_mel"),
+                    "attn": None if len(stitched) > 1 else base_out.get("attn"),
+                    "stressed": " | ".join(stressed_segs),
+                    "phonemes": " / ".join(phon_segs) if phon_segs else base_out.get("phonemes", ""),
+                })
+                return base_out
+        elif has_inline_mod and ssml_segs:
+            v1_inline_encoded = _build_v1_inline_prosody(ssml_segs, auto_stress, length_scale, pitch_shift_semitones)
+
+    elif eng not in ("frankenstein_v2", "frankenstein_v2_finetune"):
         clean_non_v2 = _strip_v2_only_tags(raw_text)
         ssml_segs = parse_mini_ssml_segments(clean_non_v2, length_scale, pitch_shift_semitones)
         if len(ssml_segs) > 1 or (len(ssml_segs) == 1 and (
@@ -1118,17 +1324,20 @@ def synth_single_universal(
             or abs(ssml_segs[0].get("pitch_shift", pitch_shift_semitones) - pitch_shift_semitones) > 1e-6
             or ssml_segs[0]["type"] == "pause"
         )):
-            wav_parts: List[np.ndarray] = []
-            stressed_segs: List[str] = []
-            last_res: Optional[Dict[str, Any]] = None
+            stitched_m: List[Tuple[np.ndarray, float]] = []
+            stressed_segs = []
+            last_res = None
             sr_out = cfg.sample_rate
-            # Если выбран random, фиксируем один рецепт на все сегменты фразы!
             effective_weighting = speaker_weighting
             fixed_recipe = ""
+            leading_pause_ms = 0.0
             for seg in ssml_segs:
                 if seg["type"] == "pause":
-                    n_sil = max(1, int(sr_out * (seg["ms"] / 1000.0)))
-                    wav_parts.append(np.zeros(n_sil, dtype=np.float32))
+                    if stitched_m:
+                        pw, pm = stitched_m[-1]
+                        stitched_m[-1] = (pw, pm + float(seg["ms"]))
+                    else:
+                        leading_pause_ms += float(seg["ms"])
                     continue
                 sub_res = synth_single_universal(
                     raw_text=seg["text"],
@@ -1157,10 +1366,15 @@ def synth_single_universal(
                     fixed_recipe = sub_res["mix_recipe"]
                     effective_weighting = fixed_recipe
                 sr_out = sub_res["sr"]
-                wav_parts.append(sub_res["wav"])
+                stitched_m.append((sub_res["wav"], 0.0))
                 stressed_segs.append(sub_res.get("stressed", seg["text"]))
                 last_res = sub_res
-            full_wav = _concat_wav_segments(wav_parts, sr_out)
+            full_wav = _concat_wav_with_crossfade(stitched_m, sr_out, crossfade_ms=16.0, trim_internal_silence=True)
+            if leading_pause_ms > 15.0:
+                full_wav = np.concatenate([
+                    np.zeros(max(1, int(round(sr_out * leading_pause_ms / 1000.0))), dtype=np.float32),
+                    full_wav,
+                ])
             wav_mel = extract_canonical_mel_from_wav(full_wav, sr_out, _mel_cfg_for_sr(sr_out, cfg))
             base_out = dict(last_res or {})
             base_out.update({
@@ -1171,9 +1385,12 @@ def synth_single_universal(
             })
             return base_out
 
-    clean_raw = raw_text if eng in ("frankenstein_v2", "frankenstein_v2_finetune") else _strip_v2_only_tags(raw_text)
-    text_in = maybe_auto_stress(clean_raw) if auto_stress else clean_raw.strip()
-    phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
+    if v1_inline_encoded is not None:
+        phon_str, pids, lids, v1_rate_scales_list, v1_pitch_deltas_list, text_in = v1_inline_encoded
+    else:
+        clean_raw = raw_text if eng in ("frankenstein_v2", "frankenstein_v2_finetune") else _strip_v2_only_tags(raw_text)
+        text_in = maybe_auto_stress(clean_raw) if auto_stress else clean_raw.strip()
+        phon_str, pids, lids = text_to_phonemes_and_ids(text_in)
 
     is_e2e = eng in ("piper", "coqui:vits", "legacy:vits_orig", "legacy:vits2", "museum:vits")
     mel_cfg: Any = cfg
@@ -1224,6 +1441,8 @@ def synth_single_universal(
         if not (0 <= p_id < m_cfg.n_prosodies):
             p_id = 0
         with torch.no_grad():
+            rs_t = torch.tensor([v1_rate_scales_list], dtype=torch.float32, device=dev) if v1_rate_scales_list is not None else None
+            pd_t = torch.tensor([v1_pitch_deltas_list], dtype=torch.float32, device=dev) if v1_pitch_deltas_list is not None else None
             out = tts.infer(
                 torch.tensor([pids], dtype=torch.long, device=dev),
                 torch.tensor([lids], dtype=torch.long, device=dev),
@@ -1238,6 +1457,8 @@ def synth_single_universal(
                 pitch_shift_semitones=pitch_shift_semitones,
                 noise_scale=noise_scale,
                 variation_scale=variation_scale,
+                rate_scales=rs_t,
+                pitch_deltas=pd_t,
             )
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy()
