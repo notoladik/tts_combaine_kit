@@ -8,15 +8,16 @@ train_v2.py — Обучение и LoRA-файнтюн FrankensteinTTS v2 (OT-C
 """
 
 import argparse
+from collections import Counter
 import contextlib
 import os
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from museum_harness.train_utils import (
     ModelEMA,
@@ -57,6 +58,55 @@ def _atomic_save(payload: Dict, target: Path) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _milestone_sort_key(path: Path) -> Tuple[int, str]:
+    stem = path.stem
+    if stem.startswith("step_"):
+        tail = stem[5:]
+        if tail.isdigit():
+            return (int(tail), path.name)
+    return (-1, path.name)
+
+
+def _rotate_milestone_checkpoints(ckpt_dir: Path, keep_last: int = 3) -> None:
+    """Оставляет только последние `keep_last` вех step_*.pt, не трогая latest.pt и best_val.pt."""
+    if keep_last <= 0:
+        return
+    miles = sorted(ckpt_dir.glob("step_*.pt"), key=_milestone_sort_key)
+    for old in miles[:-keep_last]:
+        old.unlink(missing_ok=True)
+
+
+def _build_balanced_v2_sampler(
+    rows: List[Dict],
+    max_boost: float = 10.0,
+) -> Tuple[Optional[WeightedRandomSampler], str]:
+    """
+    Балансирует мультиспикерную выборку при перекосе часов между дикторами.
+    Ограничивает буст редкого спикера порогом `max_boost`, чтобы микро-спикер не переобучался.
+    Для одного спикера возвращает (None, "").
+    """
+    if not rows:
+        return None, ""
+    counts = Counter(int(r.get("speaker_id", 0)) for r in rows)
+    if len(counts) <= 1:
+        return None, ""
+    max_cnt = max(counts.values())
+    cap = float(max_boost) if max_boost and float(max_boost) > 0.0 else float("inf")
+    per_spk_w = {
+        sid: min(cap, float(max_cnt) / float(max(1, cnt)))
+        for sid, cnt in counts.items()
+    }
+    weights = [per_spk_w[int(r.get("speaker_id", 0))] for r in rows]
+    total_rows = float(len(rows))
+    total_w = sum(counts[sid] * per_spk_w[sid] for sid in counts)
+    parts = [
+        f"spk{sid}:{counts[sid]}({100.0 * counts[sid] / total_rows:.0f}%->{100.0 * counts[sid] * per_spk_w[sid] / max(total_w, 1e-9):.0f}%)"
+        for sid in sorted(counts)
+    ]
+    sampler = WeightedRandomSampler(weights=weights, num_samples=len(rows), replacement=True)
+    return sampler, ", ".join(parts)
 
 
 @torch.no_grad()
@@ -128,6 +178,7 @@ def main() -> None:
     ap.add_argument("--overfit-gap-pct", type=float, default=15.0, help="Порог предупреждения о росте val от рекорда (%%)")
     ap.add_argument("--ema-decay", type=float, default=0.999, help="Коэффициент EMA-весов (0 = выкл; 0.999 стандарт для OT-CFM)")
     ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--keep-milestones", type=int, default=3, help="Сколько последних вех step_*.pt хранить (0 = все)")
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--start-from", default="latest", choices=["latest", "best_val", "fresh"])
     ap.add_argument("--base-ckpt", default="", help="Базовый чекпоинт v2 для LoRA-файнтюна")
@@ -215,10 +266,19 @@ def main() -> None:
                 r["speaker_id"] = int(args.target_speaker_id)
 
     active_speakers = sorted({int(r.get("speaker_id", 0)) for r in train_ds.rows})
+    train_sampler = None
+    if not args.finetune_lora and len(active_speakers) > 1:
+        train_sampler, bal_summary = _build_balanced_v2_sampler(train_ds.rows, max_boost=10.0)
+        if train_sampler is not None:
+            print(
+                f"[v2 BALANCER] Сбалансированный сэмплер по {len(active_speakers)} спикерам "
+                f"(max_boost=10x): {bal_summary}"
+            )
     train_loader = DataLoader(
         train_ds,
         batch_size=min(args.batch_size, len(train_ds)),
-        shuffle=True,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
         num_workers=args.num_workers,
         collate_fn=collate_v2,
         pin_memory=(device.type == "cuda"),
@@ -229,6 +289,16 @@ def main() -> None:
         if val_ds is not None and len(val_ds) > 0
         else None
     )
+    preview_val_indices: List[Tuple[int, int]] = []
+    if val_ds is not None and len(val_ds) > 0:
+        seen_val_spks = set()
+        for vi_idx, r in enumerate(val_ds.rows):
+            sid_v = int(r.get("speaker_id", 0))
+            if sid_v not in seen_val_spks:
+                seen_val_spks.add(sid_v)
+                preview_val_indices.append((vi_idx, sid_v))
+                if len(preview_val_indices) >= 2:
+                    break
 
     batches_per_epoch = compute_batches_per_epoch(len(train_ds), args.batch_size, drop_last=False)
     max_steps, target_epochs = resolve_max_steps(args.max_steps, args.max_epochs, batches_per_epoch, label="v2")
@@ -401,49 +471,61 @@ def main() -> None:
                             tb.add_scalar("val/overfit_gap_pct", float(res["gap_pct"]), step)
 
                         try:
-                            vb0 = next(iter(val_loader))
-                            t_len0 = int(vb0["mel_lengths"][0].item())
-                            p_len0 = int(vb0["text_lengths"][0].item())
                             model.eval()
-                            with torch.no_grad():
-                                p0 = vb0["phoneme_ids"][:1, :p_len0].to(device)
-                                l0 = vb0["lang_ids"][:1, :p_len0].to(device)
-                                sid_t = vb0.get("speaker_id", vb0.get("speaker_ids"))
-                                sid0 = int(sid_t[0].item()) if sid_t is not None else 0
-                                ref0 = vb0["target_mel"][:1, :, :t_len0].to(device)
-                                inf0 = model.infer(
-                                    p0,
-                                    lang_ids=l0,
-                                    speaker_id=sid0,
-                                    ref_mel=ref0,
-                                    n_timesteps=12,
+                            fork_devices = [device] if device.type == "cuda" else []
+                            for p_rank, (vi_idx, _) in enumerate(preview_val_indices):
+                                vb_i = collate_v2([val_ds[vi_idx]])
+                                t_len_i = int(vb_i["mel_lengths"][0].item())
+                                p_len_i = int(vb_i["text_lengths"][0].item())
+                                sid_t = vb_i.get("speaker_id", vb_i.get("speaker_ids"))
+                                sid_i = int(sid_t[0].item()) if sid_t is not None else 0
+                                with torch.no_grad(), torch.random.fork_rng(devices=fork_devices):
+                                    torch.manual_seed(1234 + p_rank)
+                                    p_i = vb_i["phoneme_ids"][:1, :p_len_i].to(device)
+                                    l_i = vb_i["lang_ids"][:1, :p_len_i].to(device)
+                                    inf_i = model.infer(
+                                        p_i,
+                                        lang_ids=l_i,
+                                        speaker_id=sid_i,
+                                        ref_mel=None,
+                                        n_timesteps=12,
+                                    )
+                                target_np = vb_i["target_mel"][0, :, :t_len_i].cpu().numpy()
+                                pred_np = inf_i["mel"][0].cpu().numpy()
+                                attn_np = inf_i["attn"][0].cpu().numpy()
+                                is_primary = (p_rank == 0)
+                                out_png = (
+                                    ckpt_dir / "previews" / f"step_{step:06d}.png"
+                                    if is_primary
+                                    else ckpt_dir / "previews" / f"step_{step:06d}_spk{sid_i}.png"
                                 )
-                            target_np = vb0["target_mel"][0, :, :t_len0].cpu().numpy()
-                            pred_np = inf0["mel"][0].cpu().numpy()
-                            attn_np = inf0["attn"][0].cpu().numpy()
-                            if save_mel_attn_preview is not None:
-                                save_mel_attn_preview(
-                                    ckpt_dir / "previews" / f"step_{step:06d}.png",
-                                    target_np,
-                                    pred_np,
-                                    attn_np,
-                                    0,
-                                    step,
-                                    title_prefix=f"v2 spk{sid0}",
-                                    tb_writer=tb,
-                                    tb_tag="val/mel_and_attn",
-                                )
-                            if tb is not None:
-                                if attn_np.ndim == 2:
-                                    tb.add_image("val/attn", attn_np[None, :, :], step)
-                                if mel_to_wav_griffin_lim is not None:
-                                    wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
-                                    tb.add_audio("val/sample_audio", wav_p[None, :], step, sample_rate=cfg.sample_rate)
-                                tb.flush()
+                                tb_img_tag = "val/mel_and_attn" if is_primary else f"val/mel_and_attn_spk{sid_i}"
+                                if save_mel_attn_preview is not None:
+                                    save_mel_attn_preview(
+                                        out_png,
+                                        target_np,
+                                        pred_np,
+                                        attn_np,
+                                        0,
+                                        step,
+                                        title_prefix=f"v2 spk{sid_i}",
+                                        tb_writer=tb,
+                                        tb_tag=tb_img_tag,
+                                        save_latest=is_primary,
+                                    )
+                                if tb is not None:
+                                    if is_primary and attn_np.ndim == 2:
+                                        tb.add_image("val/attn", attn_np[None, :, :], step)
+                                    if mel_to_wav_griffin_lim is not None:
+                                        wav_p = mel_to_wav_griffin_lim(pred_np, cfg, n_iter=20)
+                                        audio_tag = "val/sample_audio" if is_primary else f"val/sample_audio_spk{sid_i}"
+                                        tb.add_audio(audio_tag, wav_p[None, :], step, sample_rate=cfg.sample_rate)
                         except Exception as exc:
                             print(f"[v2 VAL preview warn] {exc}")
                         finally:
                             model.train()
+                            if tb is not None:
+                                tb.flush()
 
                     if res["should_stop"]:
                         print(res["stop_reason"])
@@ -458,6 +540,7 @@ def main() -> None:
                                 _build_payload(include_opt=False, is_ema_weights=(ema is not None)),
                                 ckpt_dir / f"step_{step:06d}.pt",
                             )
+                        _rotate_milestone_checkpoints(ckpt_dir, keep_last=args.keep_milestones)
                     last_saved_step = step
     except KeyboardInterrupt:
         print(f"\n[v2 ПАУЗА] Остановка пользователем на шаге {step}. Сохраняем latest.pt перед выходом...")
