@@ -341,6 +341,40 @@ def prepare_colab_dataset(
             sub_dl = dl_tmp / f"src_{idx}"
             sub_ex = unp_tmp / f"spk_{next_sid}"
             _download_or_unpack_source(src, sub_dl, sub_ex)
+            # Если пользователь положил в DATASETS уже готовый мультиспикерный пак
+            # (с train_manifest.jsonl и wavs/ внутри) — переносим его напрямую без 1-часовой
+            # переконвертации через ffmpeg и без слияния всех дикторов в один слот!
+            ready_pack_root = None
+            if (sub_ex / "dataset" / "train_manifest.jsonl").is_file():
+                ready_pack_root = sub_ex / "dataset"
+            elif (sub_ex / "train_manifest.jsonl").is_file():
+                ready_pack_root = sub_ex
+            if ready_pack_root is not None and not train_rows:
+                print(
+                    f"[PACK] '{Path(src).name}' распознан как готовый мультиспикерный датасет "
+                    f"— подключаем напрямую без повторной конвертации!"
+                )
+                shutil.rmtree(ds_dir, ignore_errors=True)
+                shutil.move(str(ready_pack_root), str(ds_dir))
+                train_rows = [json.loads(l) for l in train_p.read_text(encoding="utf-8").splitlines() if l.strip()] if train_p.exists() else []
+                val_rows = [json.loads(l) for l in val_p.read_text(encoding="utf-8").splitlines() if l.strip()] if val_p.exists() else []
+                if spk_file.exists():
+                    spk_map = json.loads(spk_file.read_text(encoding="utf-8"))
+                    existing_ids = [
+                        int(v["speaker_id"]) if isinstance(v, dict) and "speaker_id" in v else int(k)
+                        for k, v in spk_map.items()
+                        if (isinstance(v, dict) and "speaker_id" in v) or str(k).isdigit()
+                    ]
+                    if existing_ids:
+                        next_sid = max(existing_ids) + 1
+                if (ds_dir / "dataset_info.json").is_file():
+                    try:
+                        _dinfo2 = json.loads((ds_dir / "dataset_info.json").read_text(encoding="utf-8"))
+                        if int(_dinfo2.get("sample_rate") or 0) > 0:
+                            eff_sr = int(_dinfo2["sample_rate"])
+                    except Exception:
+                        pass
+                continue
             pairs = _discover_audio_text_pairs(sub_ex)
             if not pairs:
                 print(f"[SKIP] В '{src}' не найдены пары аудио + текст (.csv / .txt / .jsonl)")
