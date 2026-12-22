@@ -44,6 +44,27 @@ except Exception:
     save_mel_attn_preview = None
 
 
+def _track_validation(state, metrics, step):
+    """Track full-validation minima. Auxiliary warnings never change LR or stop training."""
+    import math
+    scores = {k: float(metrics[k]) for k in ('cfm', 'loss', 'prior', 'dur', 'f0')}
+    # Fixed heuristic: equal weight for CFM and the aggregate objective.
+    scores['balanced'] = 0.5 * scores['cfm'] + 0.5 * scores['loss']
+    if not all(math.isfinite(v) for v in scores.values()):
+        raise FloatingPointError(f'Invalid validation at step {step}: {scores}')
+    improved = []
+    for key, value in scores.items():
+        prev = state.get(key, {})
+        best = prev.get('best', float('inf'))
+        if value < best:
+            state[key] = dict(best=value, step=step, streak=0)
+            improved.append(key)
+        elif key in ('prior', 'dur', 'f0'):
+            worse = value - best > max(0.01, 0.1 * abs(best))
+            prev['streak'] = prev.get('streak', 0) + 1 if worse else 0
+    return scores, improved
+
+
 def _atomic_save(payload: Dict, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
@@ -127,14 +148,16 @@ def _evaluate(
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out = model.forward_train(**batch, use_ref_style_prob=0.0, inpaint_prob=0.0)
+            # Evaluate every speaker; weight the final partial batch by its size.
+            batch_size = next(iter(batch.values())).shape[0]
             for k in sums:
                 if k in out:
-                    sums[k] += float(out[k].item())
-            n += 1
-            if n >= 16:
-                break
+                    sums[k] += float(out[k].item()) * batch_size
+            n += batch_size
     model.train()
-    denom = float(max(1, n))
+    if not n:
+        raise ValueError('Empty validation loader')
+    denom = float(n)
     return {k: v / denom for k, v in sums.items()}
 
 
@@ -206,6 +229,7 @@ def main() -> None:
     resume_sched_state: Optional[Dict] = None
     resume_guard_state: Optional[Dict] = None
     resume_ema_state: Optional[Dict] = None
+    validation_records = {}
     legacy_best_val: Optional[float] = None
 
     if args.finetune_lora:
@@ -243,6 +267,7 @@ def main() -> None:
             resume_opt_state = ck.get("optimizer")
             resume_sched_state = ck.get("lr_scheduler")
             resume_guard_state = ck.get("overfit_guard")
+            validation_records = ck.get('validation_records_v1', {})
             resume_ema_state = ck.get("ema")
             if ck.get("best_val_metric") == "val/cfm" and "best_val" in ck:
                 legacy_best_val = float(ck["best_val"])
@@ -346,7 +371,10 @@ def main() -> None:
     tb = None
     try:
         from torch.utils.tensorboard import SummaryWriter
-        tb = SummaryWriter(log_dir=str(ckpt_dir / "tb_logs"))
+        from datetime import datetime
+        log_dir = ckpt_dir / 'tb_logs' / datetime.now().strftime('run_%Y%m%d_%H%M%S_%f')
+        tb = SummaryWriter(log_dir=str(log_dir))
+        print(f'[v2 TensorBoard] {log_dir}')
     except Exception:
         pass
 
@@ -367,6 +395,7 @@ def main() -> None:
             "epoch": round(step_to_epoch(step, batches_per_epoch), 3),
             "best_val": guard.best_val,
             "best_val_metric": "val/cfm",
+            'validation_records_v1': validation_records,
             "is_ema": bool(is_ema_weights),
             "config": asdict(cfg),
             "active_speakers": active_speakers,
@@ -435,10 +464,25 @@ def main() -> None:
                     ema_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
                     with ema_ctx:
                         v_metrics = _evaluate(model, val_loader, device, use_amp)
+                        scores, improved = _track_validation(validation_records, v_metrics, step)
                         val_cfm = v_metrics["cfm"]
                         res = guard.check_eval(val_cfm, step=step, min_step=eff_warmup)
                         reduced, old_lr, new_lr = lr_sched.step_plateau(val_cfm, step=step, min_step=eff_warmup)
 
+                        for key, name in [('cfm', 'cfm'), ('loss', 'total'), ('balanced', 'balanced')]:
+                            if key in improved:
+                                snapshot = _build_payload(include_opt=False, is_ema_weights=(ema is not None))
+                                snapshot.update(selection_metric=key, validation_scores=scores)
+                                _atomic_save(snapshot, ckpt_dir / f'best_{name}.pt')
+                        if tb is not None:
+                            tb.add_scalar('val/balanced', scores['balanced'], step)
+                        for key in ('prior', 'dur', 'f0'):
+                            record = validation_records[key]
+                            if tb is not None:
+                                tb.add_scalar(f'watch/{key}_streak', record['streak'], step)
+                            if record['streak'] >= 3:
+                                print(f"[v2 WARN] val/{key}={scores[key]:.5f}, best={record['best']:.5f} "
+                                      f"at {record['step']}, degraded for {record['streak']} evaluations")
                         tag = ""
                         if res["is_best"]:
                             _atomic_save(
