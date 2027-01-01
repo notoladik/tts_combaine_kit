@@ -1011,7 +1011,7 @@ def run_modern_standalone(target: str, args):
             "data=frankenstein_ru",
             f"run_name={m_name}",
             f"model.n_vocab={n_matcha_vocab + 1}",
-            f"trainer.max_steps={args.max_steps}",
+            f"+trainer.max_steps={args.max_steps}",
             f"paths.output_dir={run_out}",
         ]
         m_ckpts = sorted(run_out.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)

@@ -170,6 +170,43 @@ def _collect_dataset_chars_and_speakers(dataset_root: str):
     return "".join(sorted(chars_set)), sorted(speakers)
 
 
+def _collect_test_sentences(dataset_root: str) -> list:
+    meta = ensure_coqui_metadata(dataset_root)
+    preferred = []
+    relaxed = []
+    seen = set()
+    if meta.exists():
+        for idx, line in enumerate(meta.read_text(encoding="utf-8").splitlines()):
+            if idx == 0 and line.strip().startswith("audio_file|text"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 2:
+                continue
+            txt = parts[1].strip()
+            if not txt or txt in seen:
+                continue
+            seen.add(txt)
+            if 45 <= len(txt) <= 120 and len(preferred) < 2:
+                preferred.append(txt)
+            elif len(txt) >= 30 and len(relaxed) < 2:
+                relaxed.append(txt)
+            if len(preferred) >= 2:
+                break
+    out = list(preferred)
+    if len(out) < 2:
+        for txt in relaxed:
+            if txt not in out:
+                out.append(txt)
+            if len(out) >= 2:
+                break
+    if not out:
+        return [
+            "Привет, это тестовая проверка синтеза речи на русском языке.",
+            "Сегодня отличная погода и всё работает стабильно и чисто.",
+        ]
+    return out
+
+
 def build_coqui_config(arch_key: str, dataset_root: str, output_root: str, audio_profile: str = "22k_80mel") -> dict:
     base = dict(MUSEUM_MODELS[arch_key])
     chars, speakers = _collect_dataset_chars_and_speakers(dataset_root)
@@ -191,6 +228,7 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str, audio
             "punctuations": " !,.?-:",
         },
         "use_speaker_embedding": multi,
+        "test_sentences": _collect_test_sentences(dataset_root),
         "epochs": 400,
         "save_step": 1000,
         "save_n_checkpoints": 3,

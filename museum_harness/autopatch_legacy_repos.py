@@ -257,6 +257,8 @@ MONOTONIC_ALIGN_LINES = [
 
 def _patch_multiline_stft(src: str) -> str:
     """Добавляет return_complex=True и torch.view_as_real в однострочные и многострочные вызовы torch.stft(...)."""
+    # Автопочинка битой двойной запятой, оставшейся от старой версии патчера на многострочных stft
+    src = re.sub(r",(\s*),\s*return_complex\s*=\s*True\b", r",\1return_complex=True", src)
     out = []
     pos = 0
     needle = "torch.stft("
@@ -287,7 +289,13 @@ def _patch_multiline_stft(src: str) -> str:
         if "return_complex" in inner:
             out.append(src[idx:j])
         else:
-            out.append(f"torch.view_as_real(torch.stft({inner}, return_complex=True))")
+            trimmed = inner.rstrip()
+            if trimmed.endswith(","):
+                sep = "\n        " if "\n" in inner else " "
+                patched_inner = f"{trimmed}{sep}return_complex=True"
+            else:
+                patched_inner = f"{trimmed}, return_complex=True"
+            out.append(f"torch.view_as_real(torch.stft({patched_inner}))")
         pos = j
     return "".join(out)
 
@@ -321,6 +329,18 @@ def patch_python_text(src: str) -> str:
     # PyTorch 2.x: dist.reduce_op -> dist.ReduceOp, tensorboardX -> torch.utils.tensorboard
     src = src.replace("dist.reduce_op.SUM", "dist.ReduceOp.SUM")
     src = re.sub(r"\bfrom\s+tensorboardX\s+import\s+SummaryWriter\b", "from torch.utils.tensorboard import SummaryWriter", src)
+
+    # Matplotlib 3.9+ удалил canvas.tostring_rgb(), а NumPy 2.0 удалил бинарный np.fromstring(..., sep='')
+    src = re.sub(
+        r"np\.fromstring\(\s*([A-Za-z_][A-Za-z0-9_\.]*?)\.canvas\.tostring_rgb\(\s*\)\s*,\s*dtype\s*=\s*np\.uint8\s*,\s*sep\s*=\s*['\"]{2}\s*\)",
+        r"np.frombuffer(np.asarray(\1.canvas.buffer_rgba(), dtype=np.uint8)[..., :3].tobytes(), dtype=np.uint8)",
+        src,
+    )
+    src = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_\.]*?)\.canvas\.tostring_rgb\(\s*\)",
+        r"np.asarray(\1.canvas.buffer_rgba(), dtype=np.uint8)[..., :3].tobytes()",
+        src,
+    )
 
     # jaywalnut310/vits & vits2: порт '80000' (> 65535!) падает в PyTorch 2.x/Python 3.13, а '6060' часто занят
     src = re.sub(
