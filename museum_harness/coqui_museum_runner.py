@@ -205,6 +205,11 @@ def build_coqui_config(arch_key: str, dataset_root: str, output_root: str, audio
     if arch_key == "overflow":
         cfg["mel_statistics_parameter_path"] = str(out_dir / "mel_statistics.pt")
         cfg["force_generate_statistics"] = False
+    if arch_key == "fast_pitch":
+        cache_base = Path(dataset_root) / f".coqui_cache_{audio_profile}"
+        cfg["compute_f0"] = True
+        cfg["f0_cache_path"] = str(cache_base / "f0_cache")
+        cfg["energy_cache_path"] = str(cache_base / "energy_cache")
     return cfg
 
 

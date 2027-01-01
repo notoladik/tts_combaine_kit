@@ -436,6 +436,11 @@ def run_coqui(arch: str, args):
     if arch == "overflow":
         cfg["mel_statistics_parameter_path"] = str(arch_dir / "mel_statistics.pt")
         cfg["force_generate_statistics"] = False
+    if arch == "fast_pitch":
+        for cache_key in ("f0_cache_path", "energy_cache_path"):
+            cp = cfg.get(cache_key)
+            if cp:
+                Path(cp).mkdir(parents=True, exist_ok=True)
     if args.finetune:
         cfg["lr"] = min(float(cfg.get("lr", args.lr)), 1e-4)
     cfg["batch_size"] = args.batch_size
