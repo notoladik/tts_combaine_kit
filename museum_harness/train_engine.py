@@ -437,10 +437,14 @@ def run_coqui(arch: str, args):
         cfg["mel_statistics_parameter_path"] = str(arch_dir / "mel_statistics.pt")
         cfg["force_generate_statistics"] = False
     if arch == "fast_pitch":
-        for cache_key in ("f0_cache_path", "energy_cache_path"):
+        import shutil
+        for cache_key, stats_file in (("f0_cache_path", "pitch_stats.npy"), ("energy_cache_path", "energy_stats.npy")):
             cp = cfg.get(cache_key)
             if cp:
-                Path(cp).mkdir(parents=True, exist_ok=True)
+                p_dir = Path(cp)
+                p_dir.parent.mkdir(parents=True, exist_ok=True)
+                if p_dir.exists() and not (p_dir / stats_file).is_file():
+                    shutil.rmtree(p_dir, ignore_errors=True)
     if args.finetune:
         cfg["lr"] = min(float(cfg.get("lr", args.lr)), 1e-4)
     cfg["batch_size"] = args.batch_size

@@ -218,11 +218,16 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
         cfg["epochs"] = 1
         cfg["batch_size"] = min(2, batch_size)
         cfg["save_step"] = 2
+        cfg["eval_split_size"] = 0.25
         cfg["mixed_precision"] = False
         if key == "fast_pitch":
-            for ck in ("f0_cache_path", "energy_cache_path"):
-                if cfg.get(ck):
-                    Path(cfg[ck]).mkdir(parents=True, exist_ok=True)
+            for ck, stats_file in (("f0_cache_path", "pitch_stats.npy"), ("energy_cache_path", "energy_stats.npy")):
+                cp = cfg.get(ck)
+                if cp:
+                    p_dir = Path(cp)
+                    p_dir.parent.mkdir(parents=True, exist_ok=True)
+                    if p_dir.exists() and not (p_dir / stats_file).is_file():
+                        shutil.rmtree(p_dir, ignore_errors=True)
         cfg_p = out_dir / "smoke_config.json"
         cfg_p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         cmd = [sys.executable, "-m", "TTS.bin.train_tts", "--config_path", str(cfg_p)]
@@ -232,6 +237,7 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
         cfg["epochs"] = 1
         cfg["batch_size"] = min(2, batch_size)
         cfg["save_step"] = 2
+        cfg["eval_split_size"] = 0.25
         cfg["mixed_precision"] = False
         cfg_p = out_dir / "smoke_vocoder_config.json"
         cfg_p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
