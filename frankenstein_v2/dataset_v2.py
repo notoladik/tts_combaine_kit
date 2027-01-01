@@ -15,7 +15,7 @@ from torch.utils.data import Dataset
 
 from frankenstein_engine.mel_and_mask import build_mel_basis, extract_f0_semitones_and_energy
 from frankenstein_engine.config import PAD_ID
-from .config_v2 import FrankensteinV2Config
+from .config_v2 import FrankensteinV2Config, emotion_to_id
 from .frontend_v2 import text_to_v2_inputs
 
 
@@ -83,6 +83,7 @@ class FrankensteinV2Dataset(Dataset):
             row["phoneme_ids"] = frontend["phoneme_ids"]
             row["lang_ids"] = frontend["lang_ids"]
             row["speaker_id"] = int(row.get("speaker_id", 0))
+            row["emotion_id"] = emotion_to_id(row.get("emotion"))
             self.rows.append(row)
 
     def __len__(self):
@@ -132,6 +133,7 @@ class FrankensteinV2Dataset(Dataset):
             "lang_ids": np.asarray(row["lang_ids"], dtype=np.int64),
             "mel": mel.astype(np.float32), "f0": f0.astype(np.float32), "energy": energy.astype(np.float32),
             "speaker_id": int(row["speaker_id"]),
+            "emotion_id": int(row.get("emotion_id", 0)),
         }
 
 
@@ -148,6 +150,7 @@ def collate_v2(items: List[Dict]) -> Dict[str, torch.Tensor]:
     energy = np.zeros((b, max_mel), dtype=np.float32)
     mel_lens = np.zeros(b, dtype=np.int64)
     speakers = np.zeros(b, dtype=np.int64)
+    emotions = np.zeros(b, dtype=np.int64)
     for i, item in enumerate(items):
         tl, ml = len(item["phoneme_ids"]), item["mel"].shape[1]
         phon[i, :tl] = item["phoneme_ids"]
@@ -155,9 +158,11 @@ def collate_v2(items: List[Dict]) -> Dict[str, torch.Tensor]:
         mel[i, :, :ml] = item["mel"]
         f0[i, :ml], energy[i, :ml] = item["f0"][:ml], item["energy"][:ml]
         text_lens[i], mel_lens[i], speakers[i] = tl, ml, int(item["speaker_id"])
+        emotions[i] = int(item.get("emotion_id", 0))
     return {
         "phoneme_ids": torch.from_numpy(phon), "lang_ids": torch.from_numpy(langs),
         "text_lengths": torch.from_numpy(text_lens), "target_mel": torch.from_numpy(mel),
         "mel_lengths": torch.from_numpy(mel_lens), "target_f0": torch.from_numpy(f0),
         "target_energy": torch.from_numpy(energy), "speaker_id": torch.from_numpy(speakers),
+        "emotion_id": torch.from_numpy(emotions),
     }

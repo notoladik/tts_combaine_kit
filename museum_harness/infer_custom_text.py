@@ -89,6 +89,41 @@ def _strip_v2_only_tags(text: str) -> str:
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_EMOTION_TAG_RE = re.compile(r"<\s*emotion\b(?P<attrs>[^>]*)>", re.IGNORECASE)
+_EMOTION_CLOSE_RE = re.compile(r"<\s*/\s*emotion\s*>", re.IGNORECASE)
+
+
+def extract_emotion_tag(text: str):
+    """Вынимает <emotion=angry>, <emotion=angry strength=1.5> или <emotion name="angry" strength="1.5">.
+    Возвращает (текст_без_тегов, имя_или_None, сила_или_None); все теги эмоций вырезаются."""
+    if not text or "<" not in text:
+        return text, None, None
+    first = _EMOTION_TAG_RE.search(text)
+    if first is None:
+        cleaned = _EMOTION_CLOSE_RE.sub("", text)
+        if cleaned == text:
+            return text, None, None
+        return re.sub(r"\s{2,}", " ", cleaned).strip(), None, None
+    attrs = first.group("attrs") or ""
+    emo_name = None
+    m_name = re.match(r'\s*=\s*"?([^\s">]+)"?', attrs)
+    if m_name is None:
+        m_name = re.search(r'\bname\s*=\s*"?([^\s">]+)"?', attrs, re.IGNORECASE)
+    if m_name is not None:
+        emo_name = m_name.group(1).strip()
+    emo_strength = None
+    m_str = re.search(r'\bstrength\s*=\s*"?([0-9]+(?:\.[0-9]+)?)"?', attrs, re.IGNORECASE)
+    if m_str is not None:
+        try:
+            emo_strength = max(0.0, min(3.0, float(m_str.group(1))))
+        except ValueError:
+            emo_strength = None
+    cleaned = _EMOTION_TAG_RE.sub("", text)
+    cleaned = _EMOTION_CLOSE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned, emo_name, emo_strength
+
+
 def load_cached_v2_model(ckpt_file: Path, device: str):
     """Загружает и кэширует в RAM модель FrankensteinTTSv2 (используется и в речи, и в пении)."""
     import torch
@@ -1041,6 +1076,8 @@ def synth_single_universal(
     v2_whisper_level: float = 0.0,
     v2_random_seed: Optional[int] = None,
     v2_ref_audio: Optional[Any] = None,
+    v2_emotion: str = "",
+    v2_emotion_strength: float = 1.0,
     auto_split: bool = True,
     max_chunk_chars: int = 180,
     _allow_auto_split: bool = True,
@@ -1090,6 +1127,8 @@ def synth_single_universal(
                     v2_whisper_level=v2_whisper_level,
                     v2_random_seed=v2_random_seed,
                     v2_ref_audio=v2_ref_audio,
+                    v2_emotion=v2_emotion,
+                    v2_emotion_strength=v2_emotion_strength,
                     auto_split=auto_split,
                     max_chunk_chars=max_chunk_chars,
                     _allow_auto_split=_allow_auto_split,
@@ -1108,6 +1147,12 @@ def synth_single_universal(
                 "stressed": " | ".join(stressed_parts),
             })
             return base_out
+
+    raw_text, _tag_emo, _tag_str = extract_emotion_tag(raw_text)
+    if _tag_emo:
+        v2_emotion = _tag_emo
+    if _tag_str is not None:
+        v2_emotion_strength = float(_tag_str)
 
     # Умное авто-разбиение длинных текстов по предложениям + мягкая кроссфейд-склейка
     if auto_split and _allow_auto_split:
@@ -1150,6 +1195,8 @@ def synth_single_universal(
                     v2_whisper_level=v2_whisper_level,
                     v2_random_seed=v2_random_seed,
                     v2_ref_audio=v2_ref_audio,
+                    v2_emotion=v2_emotion,
+                    v2_emotion_strength=v2_emotion_strength,
                     auto_split=False,
                     _allow_auto_split=False,
                 )
@@ -1513,6 +1560,18 @@ def synth_single_universal(
             except Exception as exc:
                 print(f"[v2 ref_audio warn] Не удалось прочитать референс стиля: {exc}")
 
+        emo_id_v2 = None
+        emo_name = (v2_emotion or "").strip()
+        if emo_name and emo_name.lower() not in ("none", "auto", "off"):
+            from frankenstein_v2.config_v2 import emotion_to_id, EMOTIONS_V2
+            emo_id_v2 = emotion_to_id(emo_name)
+            if emo_id_v2 == 0 and emo_name.lower() not in ("neutral", "0", "нейтрально", "нейтральная"):
+                print(f"[v2 emotion warn] Неизвестная эмоция '{emo_name}'. Доступно: {', '.join(EMOTIONS_V2)}")
+            if hasattr(tts_v2, "emotion_emb") and float(tts_v2.emotion_emb.weight.detach().abs().max()) == 0.0:
+                print("[v2 emotion] Эта модель ещё не обучена с метками эмоций — тег не изменит звук. Дообучите v2 на датасете с полем emotion.")
+            if ref_mel_t is not None:
+                print("[v2 emotion] Задан V2_REF_AUDIO — стиль берётся из референса, эмоция игнорируется.")
+
         with torch.no_grad():
             out = tts_v2.infer(
                 torch.tensor([pids], dtype=torch.long, device=dev),
@@ -1535,6 +1594,8 @@ def synth_single_universal(
                 pause_ms=torch.tensor([v2_inp["pause_ms"]], dtype=torch.float32, device=dev),
                 whisper_levels=torch.tensor([v2_inp["whisper_levels"]], dtype=torch.float32, device=dev),
                 breath_flags=torch.tensor([v2_inp["breath_flags"]], dtype=torch.float32, device=dev),
+                emotion_id=emo_id_v2,
+                emotion_strength=float(v2_emotion_strength or 1.0),
             )
         pred_mel = out["mel"][0].cpu().numpy()
         attn = out["attn"][0].cpu().numpy()

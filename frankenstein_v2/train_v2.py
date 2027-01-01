@@ -29,7 +29,7 @@ from museum_harness.train_utils import (
     step_to_epoch,
 )
 
-from .config_v2 import AUDIO_PROFILES, FrankensteinV2Config
+from .config_v2 import AUDIO_PROFILES, EMOTIONS_V2, FrankensteinV2Config
 from .dataset_v2 import FrankensteinV2Dataset, collate_v2
 from .model_v2 import FrankensteinTTSv2
 
@@ -291,6 +291,15 @@ def main() -> None:
                 r["speaker_id"] = int(args.target_speaker_id)
 
     active_speakers = sorted({int(r.get("speaker_id", 0)) for r in train_ds.rows})
+    emo_counts = Counter(int(r.get("emotion_id", 0)) for r in train_ds.rows)
+    emotion_trained = any(k != 0 for k in emo_counts)
+    if emotion_trained:
+        emo_summary = ", ".join(
+            f"{EMOTIONS_V2[k]}:{v}"
+            for k, v in sorted(emo_counts.items())
+            if k < len(EMOTIONS_V2)
+        )
+        print(f"[v2 EMOTIONS] {emo_summary}")
     train_sampler = None
     if not args.finetune_lora and len(active_speakers) > 1:
         train_sampler, bal_summary = _build_balanced_v2_sampler(train_ds.rows, max_boost=10.0)
@@ -399,6 +408,8 @@ def main() -> None:
             "is_ema": bool(is_ema_weights),
             "config": asdict(cfg),
             "active_speakers": active_speakers,
+            "emotion_vocab": list(EMOTIONS_V2),
+            "emotion_trained": bool(emotion_trained),
             "finetune_speaker_id": int(args.target_speaker_id) if args.finetune_lora else None,
             "is_lora": bool(args.finetune_lora),
             "lora_r": int(args.lora_r) if args.finetune_lora else 0,

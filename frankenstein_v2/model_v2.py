@@ -46,6 +46,9 @@ class FrankensteinTTSv2(nn.Module):
         self.style_emb = nn.Embedding(c.n_speakers, c.style_dim)
         nn.init.normal_(self.timbre_emb.weight, 0.0, 0.1)
         nn.init.normal_(self.style_emb.weight, 0.0, 0.1)
+        # Таблица эмоций: стартует с нулей, поэтому старые чекпоинты звучат 1-в-1 как раньше
+        self.emotion_emb = nn.Embedding(int(getattr(c, "n_emotions", 16)), c.style_dim)
+        nn.init.zeros_(self.emotion_emb.weight)
 
         self.ref_style_enc = ReferenceStyleEncoder(
             c.n_mels,
@@ -101,6 +104,7 @@ class FrankensteinTTSv2(nn.Module):
         target_f0: torch.Tensor,
         target_energy: torch.Tensor,
         speaker_id: torch.Tensor,
+        emotion_id: Optional[torch.Tensor] = None,
         use_ref_style_prob: float = 0.5,
         inpaint_prob: float = 0.15,
     ) -> Dict[str, torch.Tensor]:
@@ -118,8 +122,11 @@ class FrankensteinTTSv2(nn.Module):
         f0_gt = self._average_by_duration(target_f0, attn, text_mask)
         en_gt = self._average_by_duration(target_energy, attn, text_mask)
 
-        # Стиль: либо из таблицы, либо из референсного мела (с маской без паддинга!)
-        style_tbl = self.style_emb(speaker_id)
+        # Стиль: либо из таблицы (+ эмоция), либо из референсного мела (с маской без паддинга!)
+        if emotion_id is None:
+            emotion_id = torch.zeros_like(speaker_id)
+        emotion_id = emotion_id.clamp(0, self.emotion_emb.num_embeddings - 1)
+        style_tbl = self.style_emb(speaker_id) + self.emotion_emb(emotion_id)
         loss_style_grl = torch.zeros((), device=target_mel.device)
         if use_ref_style_prob > 0.0 and torch.rand(1).item() < use_ref_style_prob:
             style_ref, spk_logits = self.ref_style_enc(
@@ -223,6 +230,8 @@ class FrankensteinTTSv2(nn.Module):
         forced_f0_semi: Optional[torch.Tensor] = None,
         forced_f0_frame: Optional[torch.Tensor] = None,
         energy_delta_frame: Optional[torch.Tensor] = None,
+        emotion_id: Optional[int] = None,
+        emotion_strength: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         b, t_text = phoneme_ids.shape
         device = phoneme_ids.device
@@ -255,6 +264,10 @@ class FrankensteinTTSv2(nn.Module):
                 style_vec = style_vec.expand(b, -1)
         else:
             style_vec = _mix_embedding(self.style_emb)
+            if emotion_id is not None and float(emotion_strength) != 0.0:
+                eid = int(max(0, min(self.emotion_emb.num_embeddings - 1, int(emotion_id))))
+                emo_vec = self.emotion_emb(torch.tensor([eid], dtype=torch.long, device=device))
+                style_vec = style_vec + float(emotion_strength) * emo_vec.expand(b, -1)
 
         mu_dur, log_std_dur, f0_semi, energy = self.variance.predict_params(h_text, style_vec, text_mask)
         if forced_f0_semi is not None:

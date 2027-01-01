@@ -71,6 +71,32 @@ VOCAB_V2_EN_SYMBOLS = list(VOCAB_V2_SYMBOLS) + list(ARPABET_EN_SYMBOLS)
 SYMBOL_TO_ID_V2_EN = {s: i for i, s in enumerate(VOCAB_V2_EN_SYMBOLS)}
 ID_TO_SYMBOL_V2_EN = {i: s for i, s in enumerate(VOCAB_V2_EN_SYMBOLS)}
 
+EMOTIONS_V2 = [
+    "neutral", "happy", "sad", "angry", "surprise", "fear", "disgust",
+    "arrogance", "laughing", "whisper", "poem", "tongue_twister",
+]
+EMOTION_ALIASES_V2 = {
+    "sgorogovrki": "tongue_twister", "скороговорка": "tongue_twister", "скороговорки": "tongue_twister",
+    "нейтрально": "neutral", "нейтральная": "neutral", "радость": "happy", "весело": "happy",
+    "грусть": "sad", "грустно": "sad", "злость": "angry", "злой": "angry", "гнев": "angry",
+    "удивление": "surprise", "страх": "fear", "отвращение": "disgust", "надменность": "arrogance",
+    "смех": "laughing", "шёпот": "whisper", "шепот": "whisper", "стих": "poem", "стихи": "poem",
+}
+EMOTION_TO_ID_V2 = {e: i for i, e in enumerate(EMOTIONS_V2)}
+
+
+def emotion_to_id(name) -> int:
+    """Возвращает id эмоции (0 = neutral для пустых/неизвестных)."""
+    if name is None:
+        return 0
+    if isinstance(name, int):
+        return name if 0 <= name < len(EMOTIONS_V2) else 0
+    key = str(name).strip().lower()
+    if key.isdigit():
+        return emotion_to_id(int(key))
+    key = EMOTION_ALIASES_V2.get(key, key)
+    return EMOTION_TO_ID_V2.get(key, 0)
+
 
 @dataclass
 class FrankensteinV2Config:
@@ -89,6 +115,7 @@ class FrankensteinV2Config:
     use_en_arpabet: bool = False
     n_speakers: int = 128
     n_langs: int = 8
+    n_emotions: int = 16
 
     # Расширенный энкодер с RoPE + SwiGLU
     d_model: int = 256
