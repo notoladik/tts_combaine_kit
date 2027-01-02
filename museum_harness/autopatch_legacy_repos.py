@@ -450,6 +450,12 @@ def patch_python_text(src: str) -> str:
         "np.random.choice(range(len(self)), size=size, replace=False)",
         "np.random.choice(range(len(self)), size=min(size, len(self)), replace=False)",
     )
+    # Piper pysilero-vad: совместимость со старыми/новыми версиями SileroVoiceActivityDetector
+    if "hasattr(vad, 'process_array')" not in src:
+        src = src.replace(
+            "prob = vad.process_array(chunk)",
+            "prob = vad.process_array(chunk) if hasattr(vad, 'process_array') else float(vad(chunk))",
+        )
 
     def _fix_torch_load(m):
         inner = m.group(1)
