@@ -567,6 +567,9 @@ def run_legacy(repo_key: str, args):
         cfg_data["train"]["fp16_run"] = False
         cfg_data["train"].setdefault("betas", [0.9, 0.98])
         cfg_data["train"].setdefault("eps", 1e-9)
+        cfg_data["data"]["training_files"] = str(cfg_out / f"train_single_{spk_tag}.txt")
+        cfg_data["data"]["validation_files"] = str(cfg_out / f"val_single_{spk_tag}.txt")
+        cfg_data["data"]["n_speakers"] = 1
         cfg_data["data"]["load_mel_from_disk"] = False
         cfg_data["data"].setdefault("add_noise", True)
         cfg_data["model"] = {
@@ -580,8 +583,8 @@ def run_legacy(repo_key: str, args):
             "dilation_rate": 1,
             "n_block_layers": 4,
             "p_dropout_dec": 0.05,
-            "n_speakers": 64,
-            "gin_channels": 256,
+            "n_speakers": 1,
+            "gin_channels": 0,
             "n_split": 4,
             "n_sqz": 2,
             "sigmoid_scale": False,
@@ -1085,6 +1088,26 @@ def run_modern_standalone(target: str, args):
             **os.environ,
             "PYTHONPATH": os.pathsep.join([str(repo_dir / "src"), str(repo_dir), os.environ.get("PYTHONPATH", "")]),
         }
+        # Гарантируем наличие espeak-ng-data (phontab) для espeakbridge.so
+        if os.name == "posix":
+            import shutil as _sh_ed
+            import site as _site_ed
+            ed_target = piper_pkg_dir / "espeak-ng-data"
+            ed_cands = [ed_target]
+            for sp in (_site_ed.getsitepackages() if hasattr(_site_ed, "getsitepackages") else []):
+                sp_p = Path(sp)
+                if sp_p.is_dir():
+                    for p_dir in sorted(sp_p.glob("piper*")):
+                        ed_cands.append(p_dir / "espeak-ng-data")
+            ed_cands.extend([
+                Path("/usr/lib/x86_64-linux-gnu/espeak-ng-data"),
+                Path("/usr/share/espeak-ng-data"),
+            ])
+            found_ed = next((c for c in ed_cands if (c / "phontab").is_file()), None)
+            if found_ed is not None:
+                if not (ed_target / "phontab").is_file() and found_ed != ed_target:
+                    _sh_ed.copytree(found_ed, ed_target, dirs_exist_ok=True)
+                piper_env["ESPEAK_DATA_PATH"] = str(ed_target if (ed_target / "phontab").is_file() else found_ed)
         build_sh = repo_dir / "build_monotonic_align.sh"
         if build_sh.exists() and os.name == "posix":
             subprocess.run(["bash", str(build_sh)], cwd=str(repo_dir), check=False)

@@ -404,9 +404,15 @@ def patch_python_text(src: str) -> str:
         r"pad_center(\1, size=\2)",
         src,
     )
-    # Librosa >= 0.10 требует именованные аргументы для stft() после y (не трогаем torch.stft)
+    # Автопочинка ошибочно пропатченного `def stft(x, n_fft=..., ...)` из предыдущей версии патчера
     src = re.sub(
-        r"(?<!torch\.)\bstft\(\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^)=\n]+?)\s*\)",
+        r"\bdef\s+stft\(\s*([^,=\n]+?)\s*,\s*n_fft=([^,=\n]+?)\s*,\s*hop_length=([^,=\n]+?)\s*,\s*win_length=([^,=\n]+?)\s*,\s*window=([^)=\n]+?)\s*\)\s*:",
+        r"def stft(\1, \2, \3, \4, \5):",
+        src,
+    )
+    # Librosa >= 0.10 требует именованные аргументы для stft() после y (не трогаем torch.stft и def stft)
+    src = re.sub(
+        r"(?<!def )(?<!torch\.)\bstft\(\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^)=\n]+?)\s*\)",
         r"stft(\1, n_fft=\2, hop_length=\3, win_length=\4, window=\5)",
         src,
     )
