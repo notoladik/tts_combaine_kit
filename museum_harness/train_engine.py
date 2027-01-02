@@ -560,6 +560,9 @@ def run_legacy(repo_key: str, args):
     elif repo_key == "glow_tts":
         _ensure_pip_pkgs([("unidecode", "Unidecode"), ("inflect", "inflect")])
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
+        cfg_data["data"]["load_mel_from_disk"] = False
+        cfg_data["data"].setdefault("add_noise", True)
+        local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
         _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "tacotron2_nvidia":
         try:
@@ -618,8 +621,30 @@ def run_legacy(repo_key: str, args):
         pwg_wavs_val = [line.split("|", 1)[0] for line in (cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
         (run_out / "train_wavs.scp").write_text("\n".join(f"{Path(p).stem} {p}" for p in pwg_wavs_train) + "\n", encoding="utf-8")
         (run_out / "val_wavs.scp").write_text("\n".join(f"{Path(p).stem} {p}" for p in pwg_wavs_val) + "\n", encoding="utf-8")
-        arch_yaml_candidates = list((repo_dir / "egs").rglob(f"*{args.vocoder_arch}*.yaml"))
-        cfg_yaml = arch_yaml_candidates[0] if arch_yaml_candidates else (cfg_out / "pwg_canonical_audio.yaml")
+        arch_yaml_candidates = sorted((repo_dir / "egs").rglob(f"*{args.vocoder_arch}*.yaml"))
+        audio_prof_pwg = str(getattr(args, "audio_profile", "22k_80mel") or "22k_80mel").strip()
+        prof_pwg = AUDIO_PROFILES.get(audio_prof_pwg, AUDIO_PROFILES["22k_80mel"])
+        src_yaml = None
+        if int(prof_pwg["sample_rate"]) == 22050:
+            lj_cands = [p for p in arch_yaml_candidates if "ljspeech" in str(p).lower()]
+            if lj_cands:
+                src_yaml = lj_cands[0]
+        if src_yaml is None:
+            src_yaml = arch_yaml_candidates[0] if arch_yaml_candidates else (cfg_out / "pwg_canonical_audio.yaml")
+        cfg_yaml = run_out / "pwg_config.yaml"
+        import re as _re_pwg
+        y_txt = src_yaml.read_text(encoding="utf-8")
+        for yk, yv in (
+            ("sampling_rate", int(prof_pwg["sample_rate"])),
+            ("fft_size", int(prof_pwg["n_fft"])),
+            ("hop_size", int(prof_pwg["hop_length"])),
+            ("win_length", int(prof_pwg["win_length"])),
+            ("num_mels", int(prof_pwg["n_mels"])),
+            ("fmin", int(prof_pwg["fmin"])),
+            ("fmax", int(prof_pwg["fmax"])),
+        ):
+            y_txt = _re_pwg.sub(rf"^({yk}\s*:\s*)[^\n#]+", rf"\g<1>{yv} ", y_txt, flags=_re_pwg.MULTILINE)
+        cfg_yaml.write_text(y_txt, encoding="utf-8")
         dump_dir = Path("/content/pwg_dump") if Path("/content").exists() else (run_out / "dump")
         _run([
             sys.executable, "-m", "parallel_wavegan.bin.preprocess",
@@ -931,13 +956,23 @@ def run_modern_standalone(target: str, args):
     _ensure_espeak_ng()
 
     if target == "piper":
-        try:
-            _run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"])
-        except Exception:
-            try:
-                _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", str(repo_dir)])
-            except Exception:
-                _run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)])
+        _ensure_pip_pkgs([
+            ("scikit_build_core", "scikit-build-core"),
+            ("lightning", "lightning"),
+            ("onnxruntime", "onnxruntime"),
+        ])
+        for pip_cmd in (
+            [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"],
+            [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", str(repo_dir)],
+            [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)],
+        ):
+            r_pip = subprocess.run(pip_cmd, check=False)
+            if r_pip.returncode == 0:
+                break
+        piper_env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(repo_dir / "src"), str(repo_dir), os.environ.get("PYTHONPATH", "")]),
+        }
         build_sh = repo_dir / "build_monotonic_align.sh"
         if build_sh.exists() and os.name == "posix":
             subprocess.run(["bash", str(build_sh)], cwd=str(repo_dir), check=False)
@@ -976,7 +1011,7 @@ def run_modern_standalone(target: str, args):
         elif base_src:
             print(f"[Piper FINETUNE/WARM-START] Дообучение от чекпоинта: {base_src}")
             cmd.extend(["--ckpt_path", base_src])
-        _run(cmd, cwd=repo_dir)
+        _run(cmd, cwd=repo_dir, env=piper_env)
 
     elif target == "matcha_tts":
         subprocess.run([

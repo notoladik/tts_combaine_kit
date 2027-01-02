@@ -327,6 +327,14 @@ def patch_python_text(src: str) -> str:
         r"(lambda _i: __import__('types').SimpleNamespace(sample_rate=_i.samplerate, num_frames=_i.frames, num_channels=_i.channels))(__import__('soundfile').info(str(\1)))",
         src,
     )
+    # torchaudio >= 2.9 удалил torchaudio.sox_effects; заменяем apply_effects_file на загрузку через soundfile
+    src = re.sub(
+        r"\btorchaudio\.sox_effects\.apply_effects_file\(\s*([^,\n]+?)\s*,\s*effects\s*=[^)\n]+\)",
+        r"(lambda _a, _sr: (__import__('torch').from_numpy(_a.mean(axis=1) if _a.ndim > 1 else _a).unsqueeze(0).float(), int(_sr)))(*__import__('soundfile').read(str(\1), dtype='float32'))",
+        src,
+    )
+    # Снижаем num_workers >= 4 до 2, чтобы старые DataLoader не роняли Colab по RAM (SIGKILL)
+    src = re.sub(r"\bnum_workers\s*=\s*(?:[4-9]|[1-9]\d+)\b", "num_workers=2", src)
     # Grad-TTS sample_test_batch падает на маленьких валидациях (len(val) < params.test_size)
     src = src.replace(
         "np.random.choice(range(len(self)), size=size, replace=False)",
@@ -410,6 +418,7 @@ def patch_repo_dir(repo_dir: Path):
     # Если репозиторий использует webrtcvad (например, ForwardTacotron) и реальный пакет не установлен,
     # кладём рядом pure-NumPy fallback `webrtcvad.py`, который не требует C-компиляции на Python 3.13.
     uses_webrtcvad = False
+    uses_monotonic_align = False
     changed = 0
     for py_file in repo_dir.rglob("*.py"):
         if "apex" in py_file.parts or py_file.name == "webrtcvad.py":
@@ -417,10 +426,18 @@ def patch_repo_dir(repo_dir: Path):
         orig = py_file.read_text(encoding="utf-8", errors="replace")
         if "import webrtcvad" in orig or "from webrtcvad" in orig:
             uses_webrtcvad = True
+        if "monotonic_align" in orig:
+            uses_monotonic_align = True
         patched = patch_python_text(orig)
         if patched != orig:
             py_file.write_text(patched, encoding="utf-8")
             changed += 1
+
+    if uses_monotonic_align and ma_patched == 0 and not (repo_dir / "monotonic_align").exists():
+        ma_root = repo_dir / "monotonic_align"
+        ma_root.mkdir(parents=True, exist_ok=True)
+        (ma_root / "__init__.py").write_text("\n".join(MONOTONIC_ALIGN_LINES) + "\n", encoding="utf-8")
+        ma_patched += 1
 
     if uses_webrtcvad:
         try:
