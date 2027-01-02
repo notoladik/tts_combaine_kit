@@ -253,11 +253,21 @@ MONOTONIC_ALIGN_LINES = [
     "        paths = np.transpose(paths, (0, 2, 1))",
     "    return torch.from_numpy(paths).to(device=device, dtype=dtype)",
     "",
-    "def mask_from_lens(lens, max_len=None):",
-    "    if max_len is None:",
-    "        max_len = int(lens.max().item())",
-    "    ids = torch.arange(0, max_len, device=lens.device, dtype=lens.dtype)",
-    "    return ids.unsqueeze(0) < lens.unsqueeze(1)",
+    "def mask_from_lens(similarity, input_lengths=None, output_lengths=None):",
+    "    if output_lengths is None:",
+    "        lens = similarity",
+    "        max_len = input_lengths if input_lengths is not None else int(lens.max().item())",
+    "        ids = torch.arange(0, max_len, device=lens.device, dtype=lens.dtype)",
+    "        return ids.unsqueeze(0) < lens.unsqueeze(1)",
+    "    mask = torch.zeros_like(similarity)",
+    "    for b in range(similarity.shape[0]):",
+    "        l1 = int(input_lengths[b].item()) if torch.is_tensor(input_lengths) else int(input_lengths[b])",
+    "        l2 = int(output_lengths[b].item()) if torch.is_tensor(output_lengths) else int(output_lengths[b])",
+    "        if similarity.shape[1] >= l1 and similarity.shape[2] >= l2:",
+    "            mask[b, :l1, :l2] = 1",
+    "        else:",
+    "            mask[b, :l2, :l1] = 1",
+    "    return mask",
 ]
 
 
@@ -392,6 +402,12 @@ def patch_python_text(src: str) -> str:
     src = re.sub(
         r"\bpad_center\(\s*([^,=\n]+)\s*,\s*([^,=\n\)]+)\s*\)",
         r"pad_center(\1, size=\2)",
+        src,
+    )
+    # Librosa >= 0.10 требует именованные аргументы для stft() после y (не трогаем torch.stft)
+    src = re.sub(
+        r"(?<!torch\.)\bstft\(\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^,=\n]+?)\s*,\s*([^)=\n]+?)\s*\)",
+        r"stft(\1, n_fft=\2, hop_length=\3, win_length=\4, window=\5)",
         src,
     )
     # torchaudio >= 2.9 удалил torchaudio.info(); заменяем на soundfile.info с тем же интерфейсом

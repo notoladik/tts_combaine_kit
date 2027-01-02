@@ -256,8 +256,11 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
     try:
         res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=timeout)
         if res.returncode != 0:
-            combined = (res.stderr or "") + "\n" + (res.stdout or "")
-            return "FAIL", time.perf_counter() - t0, _tail(res.stderr or res.stdout), combined[-2500:]
+            detail = (
+                "--- STDERR (tail) ---\n" + (res.stderr or "")[-2500:]
+                + "\n--- STDOUT (tail) ---\n" + (res.stdout or "")[-1000:]
+            )
+            return "FAIL", time.perf_counter() - t0, _tail(res.stderr or res.stdout), detail
         return "PASS", time.perf_counter() - t0, "exit 0", ""
     except subprocess.TimeoutExpired:
         return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s", ""
@@ -309,8 +312,11 @@ def _run_train_engine(
         res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=timeout)
         dt = time.perf_counter() - t0
         if res.returncode != 0:
-            combined = (res.stderr or "") + "\n" + (res.stdout or "")
-            return "FAIL", dt, _tail(res.stderr or res.stdout), combined[-2500:]
+            detail = (
+                "--- STDERR (tail) ---\n" + (res.stderr or "")[-2500:]
+                + "\n--- STDOUT (tail) ---\n" + (res.stdout or "")[-1000:]
+            )
+            return "FAIL", dt, _tail(res.stderr or res.stdout), detail
         after_pts = set(drive_dir.rglob("*.pt"))
         new_pts = after_pts - before_pts
         if eng in NATIVE_ENGINES + MUSEUM_ENGINES + VOCODER_ENGINES and not new_pts:

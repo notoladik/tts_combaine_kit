@@ -1117,6 +1117,8 @@ def run_modern_standalone(target: str, args):
             "--trainer.default_root_dir", str(run_out),
             "--trainer.max_steps", str(args.max_steps),
         ]
+        if len(train_rows) < 20:
+            cmd.extend(["--data.validation_split", "0.0", "--data.num_test_examples", "0"])
         ckpts = sorted(run_out.rglob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
         if args.start_from != "fresh" and ckpts:
             cmd.extend(["--ckpt_path", str(ckpts[0])])
