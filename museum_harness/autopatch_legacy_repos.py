@@ -252,6 +252,12 @@ MONOTONIC_ALIGN_LINES = [
     "    if transposed:",
     "        paths = np.transpose(paths, (0, 2, 1))",
     "    return torch.from_numpy(paths).to(device=device, dtype=dtype)",
+    "",
+    "def mask_from_lens(lens, max_len=None):",
+    "    if max_len is None:",
+    "        max_len = int(lens.max().item())",
+    "    ids = torch.arange(0, max_len, device=lens.device, dtype=lens.dtype)",
+    "    return ids.unsqueeze(0) < lens.unsqueeze(1)",
 ]
 
 
@@ -335,6 +341,8 @@ def patch_python_text(src: str) -> str:
     )
     # Снижаем num_workers >= 4 до 2, чтобы старые DataLoader не роняли Colab по RAM (SIGKILL)
     src = re.sub(r"\bnum_workers\s*=\s*(?:[4-9]|[1-9]\d+)\b", "num_workers=2", src)
+    # SciPy >= 1.13 перенёс kaiser в scipy.signal.windows
+    src = re.sub(r"\bfrom\s+scipy\.signal\s+import\s+kaiser\b", "from scipy.signal.windows import kaiser", src)
     # Grad-TTS sample_test_batch падает на маленьких валидациях (len(val) < params.test_size)
     src = src.replace(
         "np.random.choice(range(len(self)), size=size, replace=False)",

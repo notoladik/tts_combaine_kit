@@ -562,6 +562,30 @@ def run_legacy(repo_key: str, args):
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
         cfg_data["data"]["load_mel_from_disk"] = False
         cfg_data["data"].setdefault("add_noise", True)
+        cfg_data["model"] = {
+            "hidden_channels": 192,
+            "filter_channels": 768,
+            "filter_channels_dp": 256,
+            "kernel_size": 3,
+            "p_dropout": 0.1,
+            "n_blocks_dec": 12,
+            "kernel_size_dec": 5,
+            "dilation_rate": 1,
+            "n_block_layers": 4,
+            "p_dropout_dec": 0.05,
+            "n_speakers": 64,
+            "gin_channels": 256,
+            "n_split": 4,
+            "n_sqz": 2,
+            "sigmoid_scale": False,
+            "window_size": 4,
+            "block_length": None,
+            "mean_only": True,
+            "hidden_channels_enc": 192,
+            "hidden_channels_dec": 192,
+            "n_heads": 2,
+            "n_layers_enc": 6,
+        }
         local_cfg.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
         _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "tacotron2_nvidia":
@@ -718,6 +742,7 @@ def run_legacy(repo_key: str, args):
             ptxt = _re.sub(r"batch_size\s*=.*", f"batch_size = {min(args.batch_size, 16)}", ptxt)
             ptxt = _re.sub(r"n_spks\s*=.*", "n_spks = 64", ptxt)
             ptxt = _re.sub(r"f_max\s*=.*", "f_max = 11025", ptxt)
+            ptxt = _re.sub(r"out_size\s*=.*", "out_size = fix_len_compatibility(1*22050//256)", ptxt)
             n_val_grad = max(1, len([x for x in va_p.read_text(encoding="utf-8").splitlines() if x.strip()]))
             ptxt = _re.sub(r"test_size\s*=.*", f"test_size = {min(4, n_val_grad)}", ptxt)
             params_py.write_text(ptxt, encoding="utf-8")
@@ -790,6 +815,13 @@ def run_legacy(repo_key: str, args):
                         ydata["preprocessing"]["cleaner_name"] = "no_cleaners"
                         if m_lines:
                             ydata["preprocessing"]["n_val"] = min(50, max(2, len(m_lines) // 10))
+                    ft_bs = max(2, min(int(args.batch_size), max(2, (len(m_lines) - ydata.get("preprocessing", {}).get("n_val", 2)) // 2))) if m_lines else min(int(args.batch_size), 16)
+                    for sec_k in ("tacotron", "forward_tacotron"):
+                        tr_sec = ydata.get(sec_k, {}).get("training") if isinstance(ydata.get(sec_k), dict) else None
+                        if isinstance(tr_sec, dict) and isinstance(tr_sec.get("schedule"), list):
+                            for row_s in tr_sec["schedule"]:
+                                if isinstance(row_s, list) and len(row_s) >= 4:
+                                    row_s[3] = min(int(row_s[3]), ft_bs)
                     ft_cfg_p.write_text(yaml.safe_dump(ydata, allow_unicode=True, sort_keys=False), encoding="utf-8")
                 except Exception:
                     ft_cfg_p = cfg_tpl
@@ -960,6 +992,8 @@ def run_modern_standalone(target: str, args):
             ("scikit_build_core", "scikit-build-core"),
             ("lightning", "lightning"),
             ("onnxruntime", "onnxruntime"),
+            ("pysilero_vad", "pysilero-vad"),
+            ("jsonargparse", "jsonargparse[signatures]"),
         ])
         for pip_cmd in (
             [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"],
