@@ -156,6 +156,25 @@ def _tail(text: str, lines: int = 8) -> str:
     return " | ".join(items[-lines:])[:500]
 
 
+def _timeout_info_detail(exc: subprocess.TimeoutExpired, timeout: int) -> Tuple[str, str]:
+    def _dec(val) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        return str(val)
+
+    out_s = _dec(exc.stdout)
+    err_s = _dec(exc.stderr)
+    snippet = _tail(out_s or err_s, lines=3)
+    info = f"timeout {timeout}s" + (f" | {snippet}" if snippet else "")
+    detail = (
+        "--- TIMEOUT STDERR (tail) ---\n" + err_s[-2000:]
+        + "\n--- TIMEOUT STDOUT (tail) ---\n" + out_s[-2000:]
+    )
+    return info, detail
+
+
 def _run_coqui_cfg_check(ds_dir: Path, tmp_drive: Path, audio_profile: str) -> Tuple[str, float, str]:
     t0 = time.perf_counter()
     try:
@@ -231,6 +250,10 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
         cfg["save_step"] = 2
         cfg["eval_split_size"] = 0.25
         cfg["mixed_precision"] = False
+        if isinstance(cfg.get("test_sentences"), list) and len(cfg["test_sentences"]) > 1:
+            cfg["test_sentences"] = cfg["test_sentences"][:1]
+        if "tacotron" in key:
+            cfg["max_decoder_steps"] = 50
         if key == "fast_pitch":
             for ck, stats_file in (("f0_cache_path", "pitch_stats.npy"), ("energy_cache_path", "energy_stats.npy")):
                 cp = cfg.get(ck)
@@ -262,8 +285,9 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
             )
             return "FAIL", time.perf_counter() - t0, _tail(res.stderr or res.stdout), detail
         return "PASS", time.perf_counter() - t0, "exit 0", ""
-    except subprocess.TimeoutExpired:
-        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s", ""
+    except subprocess.TimeoutExpired as exc:
+        info, detail = _timeout_info_detail(exc, timeout)
+        return "FAIL", time.perf_counter() - t0, info, detail
 
 
 def _cleanup_engine_artifacts(drive_dir: Path, keep_base_v1: bool, keep_base_v2: bool) -> None:
@@ -323,8 +347,9 @@ def _run_train_engine(
             return "FAIL", dt, "no .pt checkpoint saved", ""
         info = f"{len(new_pts)} ckpt(s)" if new_pts else "exit 0"
         return "PASS", dt, info, ""
-    except subprocess.TimeoutExpired:
-        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s", ""
+    except subprocess.TimeoutExpired as exc:
+        info, detail = _timeout_info_detail(exc, timeout)
+        return "FAIL", time.perf_counter() - t0, info, detail
 
 
 def main() -> None:
