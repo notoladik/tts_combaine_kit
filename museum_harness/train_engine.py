@@ -554,9 +554,11 @@ def run_legacy(repo_key: str, args):
     spk_tag = spk_map.get(str(args.legacy_speaker).strip(), "spk0")
     multi_fls = [cfg_out / "train_multispeaker_ipa.txt", cfg_out / "val_multispeaker_ipa.txt"]
     if repo_key == "vits_orig":
+        _ensure_pip_pkgs([("unidecode", "Unidecode"), ("inflect", "inflect")])
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
         _run([sys.executable, "train_ms.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "glow_tts":
+        _ensure_pip_pkgs([("unidecode", "Unidecode"), ("inflect", "inflect")])
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
         _run([sys.executable, "train.py", "-c", str(local_cfg), "-m", str(run_out)], cwd=repo_dir, env=_dist_env())
     elif repo_key == "tacotron2_nvidia":
@@ -603,7 +605,15 @@ def run_legacy(repo_key: str, args):
             "--checkpoint_interval", str(args.save_every),
         ], cwd=repo_dir)
     elif repo_key == "parallel_wavegan":
-        _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_dir)])
+        _ensure_pip_pkgs([("h5py", "h5py"), ("kaldiio", "kaldiio"), ("yaml", "PyYAML")])
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "--no-deps", "-e", str(repo_dir)],
+            check=False,
+        )
+        pwg_env = {
+            **os.environ,
+            "PYTHONPATH": str(repo_dir) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        }
         pwg_wavs_train = [line.split("|", 1)[0] for line in (cfg_out / "train_multispeaker_ipa.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
         pwg_wavs_val = [line.split("|", 1)[0] for line in (cfg_out / "val_multispeaker_ipa.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
         (run_out / "train_wavs.scp").write_text("\n".join(f"{Path(p).stem} {p}" for p in pwg_wavs_train) + "\n", encoding="utf-8")
@@ -612,30 +622,31 @@ def run_legacy(repo_key: str, args):
         cfg_yaml = arch_yaml_candidates[0] if arch_yaml_candidates else (cfg_out / "pwg_canonical_audio.yaml")
         dump_dir = Path("/content/pwg_dump") if Path("/content").exists() else (run_out / "dump")
         _run([
-            "parallel-wavegan-preprocess",
+            sys.executable, "-m", "parallel_wavegan.bin.preprocess",
             "--config", str(cfg_yaml),
             "--scp", str(run_out / "train_wavs.scp"),
             "--dumpdir", str(dump_dir / "train"),
-        ])
+        ], env=pwg_env)
         _run([
-            "parallel-wavegan-preprocess",
+            sys.executable, "-m", "parallel_wavegan.bin.preprocess",
             "--config", str(cfg_yaml),
             "--scp", str(run_out / "val_wavs.scp"),
             "--dumpdir", str(dump_dir / "val"),
-        ])
+        ], env=pwg_env)
         _run([
-            "parallel-wavegan-train",
+            sys.executable, "-m", "parallel_wavegan.bin.train",
             "--config", str(cfg_yaml),
             "--train-dumpdir", str(dump_dir / "train"),
             "--dev-dumpdir", str(dump_dir / "val"),
             "--outdir", str(run_out),
-        ])
+        ], env=pwg_env)
     elif repo_key == "dc_tts":
         rows = [l.split("|") for l in (cfg_out / f"train_single_{spk_tag}.txt").read_text(encoding="utf-8").splitlines() if "|" in l]
         transcript_lines = [f"{Path(w).name}|{txt}|{txt}" for w, txt in rows]
         (run_out / "transcript.csv").write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
         print(f"[DC-TTS] Репо пропатчено в {repo_dir}, transcript.csv готов в {run_out / 'transcript.csv'}.")
     elif repo_key == "vits2":
+        _ensure_pip_pkgs([("unidecode", "Unidecode"), ("inflect", "inflect")])
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
         cfg_data["train"]["fp16_run"] = False
         cfg_data["data"]["use_mel_posterior_encoder"] = True
@@ -682,6 +693,8 @@ def run_legacy(repo_key: str, args):
             ptxt = _re.sub(r"batch_size\s*=.*", f"batch_size = {min(args.batch_size, 16)}", ptxt)
             ptxt = _re.sub(r"n_spks\s*=.*", "n_spks = 64", ptxt)
             ptxt = _re.sub(r"f_max\s*=.*", "f_max = 11025", ptxt)
+            n_val_grad = max(1, len([x for x in va_p.read_text(encoding="utf-8").splitlines() if x.strip()]))
+            ptxt = _re.sub(r"test_size\s*=.*", f"test_size = {min(4, n_val_grad)}", ptxt)
             params_py.write_text(ptxt, encoding="utf-8")
         entry = "train_multi_speaker.py" if (grad_sub / "train_multi_speaker.py").exists() else "train.py"
         _run([sys.executable, entry], cwd=grad_sub)
@@ -700,6 +713,7 @@ def run_legacy(repo_key: str, args):
         }
         st_yaml = run_out / "config_ru.yml"
         st_yaml.write_text(json.dumps(st_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _ensure_pip_pkgs([("munch", "munch"), ("einops", "einops"), ("einops_exts", "einops-exts"), ("phonemizer", "phonemizer")])
         _run([sys.executable, "train_first.py", "--config_path", str(st_yaml)], cwd=repo_dir)
     elif repo_key == "forward_tacotron":
         if (repo_dir / "preprocess.py").exists() and (repo_dir / "train_forward.py").exists():
@@ -885,6 +899,13 @@ def run_vocoder_train(arch: str, args):
     if args.finetune:
         cmd.append("--finetune")
     _run(cmd)
+
+
+def _ensure_pip_pkgs(specs):
+    import importlib.util
+    missing = [pip_name for mod_name, pip_name in specs if importlib.util.find_spec(mod_name) is None]
+    if missing:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=False)
 
 
 def _ensure_espeak_ng():

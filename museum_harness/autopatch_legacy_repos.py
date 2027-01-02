@@ -316,6 +316,22 @@ def patch_python_text(src: str) -> str:
         r"librosa.filters.mel(sr=\1, n_fft=\2, n_mels=\3, fmin=\4, fmax=\5)",
         src,
     )
+    src = re.sub(
+        r"\bpad_center\(\s*([^,=\n]+)\s*,\s*([^,=\n\)]+)\s*\)",
+        r"pad_center(\1, size=\2)",
+        src,
+    )
+    # torchaudio >= 2.9 удалил torchaudio.info(); заменяем на soundfile.info с тем же интерфейсом
+    src = re.sub(
+        r"\btorchaudio\.info\(([^()\n]+)\)",
+        r"(lambda _i: __import__('types').SimpleNamespace(sample_rate=_i.samplerate, num_frames=_i.frames, num_channels=_i.channels))(__import__('soundfile').info(str(\1)))",
+        src,
+    )
+    # Grad-TTS sample_test_batch падает на маленьких валидациях (len(val) < params.test_size)
+    src = src.replace(
+        "np.random.choice(range(len(self)), size=size, replace=False)",
+        "np.random.choice(range(len(self)), size=min(size, len(self)), replace=False)",
+    )
 
     def _fix_torch_load(m):
         inner = m.group(1)
@@ -374,8 +390,11 @@ def patch_python_text(src: str) -> str:
 def patch_repo_dir(repo_dir: Path):
     apex_dir = repo_dir / "apex"
     apex_dir.mkdir(exist_ok=True)
-    (apex_dir / "__init__.py").write_text("from . import amp\n", encoding="utf-8")
+    (apex_dir / "__init__.py").write_text("from . import amp, parallel\n", encoding="utf-8")
     (apex_dir / "amp.py").write_text("\n".join(APEX_SHIM_LINES) + "\n", encoding="utf-8")
+    (apex_dir / "parallel.py").write_text(
+        "from torch.nn.parallel import DistributedDataParallel\n", encoding="utf-8"
+    )
 
     # Патчим ВСЕ пакеты monotonic_align на любой глубине (vits, vits2, glow_tts, Grad-TTS/model/monotonic_align, Matcha-TTS)
     ma_patched = 0
