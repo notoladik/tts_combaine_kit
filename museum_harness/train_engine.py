@@ -560,6 +560,13 @@ def run_legacy(repo_key: str, args):
     elif repo_key == "glow_tts":
         _ensure_pip_pkgs([("unidecode", "Unidecode"), ("inflect", "inflect")])
         _patch_repo_symbols(repo_dir / "text" / "symbols.py", multi_fls)
+        cfg_data["train"].setdefault("scheduler", "noam_dal")
+        cfg_data["train"].setdefault("warmup_steps", 4000)
+        cfg_data["train"].setdefault("ddi", True)
+        cfg_data["train"].setdefault("grad_clip_thresh", 5.0)
+        cfg_data["train"]["fp16_run"] = False
+        cfg_data["train"].setdefault("betas", [0.9, 0.98])
+        cfg_data["train"].setdefault("eps", 1e-9)
         cfg_data["data"]["load_mel_from_disk"] = False
         cfg_data["data"].setdefault("add_noise", True)
         cfg_data["model"] = {
@@ -772,13 +779,23 @@ def run_legacy(repo_key: str, args):
             "sr": 22050,
             "spect_params": {"n_fft": 1024, "win_length": 1024, "hop_length": 256},
         }
+        # StyleTTS2 meldataset.py ожидает порядок колонок `filepath|text|speaker_id` (не `filepath|speaker_id|text`!)
+        st_train = cfg_out / "train_styletts2.txt"
+        st_val = cfg_out / "val_styletts2.txt"
+        for src_name, dst_p in (("train_multispeaker_ipa.txt", st_train), ("val_multispeaker_ipa.txt", st_val)):
+            st_lines = []
+            for raw_l in (cfg_out / src_name).read_text(encoding="utf-8").splitlines():
+                parts = raw_l.split("|")
+                if len(parts) >= 3:
+                    st_lines.append(f"{parts[0]}|{parts[2]}|{parts[1]}")
+            dst_p.write_text("\n".join(st_lines) + "\n", encoding="utf-8")
         st_data_params = dict(st_cfg.get("data_params") or {})
-        st_data_params["train_data"] = str(cfg_out / "train_multispeaker_ipa.txt")
-        st_data_params["val_data"] = str(cfg_out / "val_multispeaker_ipa.txt")
+        st_data_params["train_data"] = str(st_train)
+        st_data_params["val_data"] = str(st_val)
         st_data_params["root_path"] = str(ds_root)
         ood_path = st_data_params.get("OOD_data")
         if not ood_path or not (repo_dir / str(ood_path)).is_file():
-            st_data_params["OOD_data"] = str(cfg_out / "val_multispeaker_ipa.txt")
+            st_data_params["OOD_data"] = str(st_val)
         st_cfg["data_params"] = st_data_params
         # Сохраняем конфиг ВНЕ log_dir (run_out), иначе train_first.py падает с shutil.SameFileError
         st_yaml = cfg_out / "styletts2_config_ru.yml"
@@ -1020,8 +1037,13 @@ def run_modern_standalone(target: str, args):
     _ensure_espeak_ng()
 
     if target == "piper":
+        if os.name == "posix" and not Path("/usr/include/espeak-ng/speak_lib.h").exists():
+            subprocess.run(["apt-get", "-qq", "update"], check=False)
+            subprocess.run(["apt-get", "-qq", "install", "-y", "libespeak-ng-dev"], check=False)
         _ensure_pip_pkgs([
             ("scikit_build_core", "scikit-build-core"),
+            ("cmake", "cmake"),
+            ("ninja", "ninja"),
             ("lightning", "lightning"),
             ("onnxruntime", "onnxruntime"),
             ("pysilero_vad", "pysilero-vad"),
@@ -1042,6 +1064,23 @@ def run_modern_standalone(target: str, args):
             r_pip = subprocess.run(pip_cmd, check=False)
             if r_pip.returncode == 0:
                 break
+        # Гарантируем наличие скомпилированного espeakbridge*.so внутри repo_dir/src/piper_tts/
+        piper_pkg_dir = repo_dir / "src" / "piper_tts"
+        if os.name == "posix" and piper_pkg_dir.is_dir() and not list(piper_pkg_dir.glob("espeakbridge*.so")):
+            import shutil as _sh_p
+            import site as _site_p
+            so_cands = list(repo_dir.rglob("espeakbridge*.so"))
+            if so_cands:
+                _sh_p.copy2(so_cands[0], piper_pkg_dir / so_cands[0].name)
+            else:
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "piper-tts==1.3.0"], check=False)
+                site_so = []
+                for sp in (_site_p.getsitepackages() if hasattr(_site_p, "getsitepackages") else []):
+                    sp_p = Path(sp)
+                    if sp_p.is_dir():
+                        site_so.extend(sp_p.rglob("espeakbridge*.so"))
+                if site_so:
+                    _sh_p.copy2(site_so[0], piper_pkg_dir / site_so[0].name)
         piper_env = {
             **os.environ,
             "PYTHONPATH": os.pathsep.join([str(repo_dir / "src"), str(repo_dir), os.environ.get("PYTHONPATH", "")]),
