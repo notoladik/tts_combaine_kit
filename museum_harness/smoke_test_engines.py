@@ -17,6 +17,7 @@ import argparse
 import ast
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -132,17 +133,27 @@ def _make_synthetic_dataset(ds_dir: Path, sr: int) -> None:
     (ds_dir / "speakers.json").write_text(json.dumps(speakers, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _tail(text: str, lines: int = 12) -> str:
-    items = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    # Если это вложенная ошибка train_engine.py, показываем строки ДО внешнего runpy/CalledProcessError
-    for i, ln in enumerate(items):
-        if ln.startswith("subprocess.CalledProcessError:"):
-            cut = max(0, i - 18)
-            inner = [x for x in items[cut:i] if "runpy.py" not in x and "train_engine.py" not in x]
-            if inner:
-                return " | ".join(inner[-lines:])[:400]
-            break
-    return " | ".join(items[-lines:])[:400]
+_CARET_LINE_RE = re.compile(r"^[~^ ]+$")
+
+
+def _tail(text: str, lines: int = 8) -> str:
+    raw = text or ""
+    # Отрезаем внешний traceback от train_engine.py / CalledProcessError, чтобы показать реальную внутреннюю ошибку
+    tb_marker = "Traceback (most recent call last):"
+    tb_positions = [m.start() for m in re.finditer(re.escape(tb_marker), raw)]
+    for pos in reversed(tb_positions):
+        chunk = raw[pos:]
+        if "train_engine.py" in chunk or "subprocess.CalledProcessError" in chunk:
+            before = raw[:pos].strip()
+            if before:
+                raw = before
+                break
+    items = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.strip() and not _CARET_LINE_RE.fullmatch(ln)
+    ]
+    return " | ".join(items[-lines:])[:500]
 
 
 def _run_coqui_cfg_check(ds_dir: Path, tmp_drive: Path, audio_profile: str) -> Tuple[str, float, str]:
@@ -205,10 +216,10 @@ def _run_patcher_check() -> Tuple[str, float, str]:
         return "FAIL", time.perf_counter() - t0, str(exc)
 
 
-def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: str, batch_size: int, timeout: int) -> Tuple[str, float, str]:
+def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: str, batch_size: int, timeout: int) -> Tuple[str, float, str, str]:
     t0 = time.perf_counter()
     if importlib.util.find_spec("TTS") is None:
-        return "SKIP", 0.0, "coqui-tts не установлен"
+        return "SKIP", 0.0, "coqui-tts не установлен", ""
     kind, key = eng.split(":", 1)
     out_dir = drive_dir / "museum_runs" / eng.replace(":", "_")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -245,10 +256,11 @@ def _run_coqui_engine(eng: str, ds_dir: Path, drive_dir: Path, audio_profile: st
     try:
         res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=timeout)
         if res.returncode != 0:
-            return "FAIL", time.perf_counter() - t0, _tail(res.stderr or res.stdout)
-        return "PASS", time.perf_counter() - t0, "exit 0"
+            combined = (res.stderr or "") + "\n" + (res.stdout or "")
+            return "FAIL", time.perf_counter() - t0, _tail(res.stderr or res.stdout), combined[-2500:]
+        return "PASS", time.perf_counter() - t0, "exit 0", ""
     except subprocess.TimeoutExpired:
-        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s"
+        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s", ""
 
 
 def _cleanup_engine_artifacts(drive_dir: Path, keep_base_v1: bool, keep_base_v2: bool) -> None:
@@ -272,7 +284,7 @@ def _run_train_engine(
     steps: int,
     batch_size: int,
     timeout: int,
-) -> Tuple[str, float, str]:
+) -> Tuple[str, float, str, str]:
     t0 = time.perf_counter()
     before_pts = set(drive_dir.rglob("*.pt"))
     is_ft = eng in ("frankenstein_finetune", "frankenstein_v2_finetune")
@@ -297,15 +309,16 @@ def _run_train_engine(
         res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=timeout)
         dt = time.perf_counter() - t0
         if res.returncode != 0:
-            return "FAIL", dt, _tail(res.stderr or res.stdout)
+            combined = (res.stderr or "") + "\n" + (res.stdout or "")
+            return "FAIL", dt, _tail(res.stderr or res.stdout), combined[-2500:]
         after_pts = set(drive_dir.rglob("*.pt"))
         new_pts = after_pts - before_pts
         if eng in NATIVE_ENGINES + MUSEUM_ENGINES + VOCODER_ENGINES and not new_pts:
-            return "FAIL", dt, "no .pt checkpoint saved"
+            return "FAIL", dt, "no .pt checkpoint saved", ""
         info = f"{len(new_pts)} ckpt(s)" if new_pts else "exit 0"
-        return "PASS", dt, info
+        return "PASS", dt, info, ""
     except subprocess.TimeoutExpired:
-        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s"
+        return "FAIL", time.perf_counter() - t0, f"timeout {timeout}s", ""
 
 
 def main() -> None:
@@ -391,10 +404,13 @@ def main() -> None:
         need_v2_base = "frankenstein_v2_finetune" in targets
         for ti, eng in enumerate(targets):
             if eng.startswith(("coqui:", "coqui_vocoder:")):
-                st, dt, info = _run_coqui_engine(eng, ds_dir, drive_dir, args.audio_profile, args.batch_size, args.timeout)
+                st, dt, info, detail = _run_coqui_engine(eng, ds_dir, drive_dir, args.audio_profile, args.batch_size, args.timeout)
             else:
-                st, dt, info = _run_train_engine(eng, ds_dir, drive_dir, args.audio_profile, args.steps, args.batch_size, args.timeout)
-            results.append({"target": eng, "status": st, "sec": round(dt, 2), "info": info})
+                st, dt, info, detail = _run_train_engine(eng, ds_dir, drive_dir, args.audio_profile, args.steps, args.batch_size, args.timeout)
+            entry = {"target": eng, "status": st, "sec": round(dt, 2), "info": info}
+            if detail:
+                entry["detail"] = detail
+            results.append(entry)
             print(f"  [{st}] {eng} ({dt:.1f}s) {info}", flush=True)
             rem = targets[ti + 1 :]
             _cleanup_engine_artifacts(
