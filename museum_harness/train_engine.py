@@ -994,6 +994,7 @@ def run_modern_standalone(target: str, args):
             ("onnxruntime", "onnxruntime"),
             ("pysilero_vad", "pysilero-vad"),
             ("jsonargparse", "jsonargparse[signatures]"),
+            ("pathvalidate", "pathvalidate"),
         ])
         for pip_cmd in (
             [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"],

@@ -343,6 +343,14 @@ def patch_python_text(src: str) -> str:
     src = re.sub(r"\bnum_workers\s*=\s*(?:[4-9]|[1-9]\d+)\b", "num_workers=2", src)
     # SciPy >= 1.13 перенёс kaiser в scipy.signal.windows
     src = re.sub(r"\bfrom\s+scipy\.signal\s+import\s+kaiser\b", "from scipy.signal.windows import kaiser", src)
+    # PyTorch 2.x удалил torch.qr -> torch.linalg.qr
+    src = re.sub(r"\btorch\.qr\(([^,)\n]+),\s*some\s*=\s*False\s*\)", r"torch.linalg.qr(\1, mode='complete')", src)
+    src = re.sub(r"\btorch\.qr\(([^,)\n]+)(?:,\s*some\s*=\s*True)?\s*\)", r"torch.linalg.qr(\1, mode='reduced')", src)
+    # ForwardTacotron BinnedLengthSampler падает, если батч > длины маленького датасета
+    src = src.replace(
+        "binned_idx = np.stack(bins).reshape(-1)",
+        "binned_idx = np.stack(bins).reshape(-1) if bins else np.arange(len(self.lengths))",
+    )
     # Grad-TTS sample_test_batch падает на маленьких валидациях (len(val) < params.test_size)
     src = src.replace(
         "np.random.choice(range(len(self)), size=size, replace=False)",
@@ -421,6 +429,7 @@ def patch_repo_dir(repo_dir: Path):
         has_compiled = any(ma_dir.glob("core*.so")) or any(ma_dir.glob("core*.pyd"))
         if not has_compiled:
             (ma_dir / "__init__.py").write_text("\n".join(MONOTONIC_ALIGN_LINES) + "\n", encoding="utf-8")
+            (ma_dir / "core.py").write_text("from . import _max_path_jit as maximum_path_c\n", encoding="utf-8")
             ma_patched += 1
 
     # Если репозиторий использует webrtcvad (например, ForwardTacotron) и реальный пакет не установлен,
@@ -445,6 +454,7 @@ def patch_repo_dir(repo_dir: Path):
         ma_root = repo_dir / "monotonic_align"
         ma_root.mkdir(parents=True, exist_ok=True)
         (ma_root / "__init__.py").write_text("\n".join(MONOTONIC_ALIGN_LINES) + "\n", encoding="utf-8")
+        (ma_root / "core.py").write_text("from . import _max_path_jit as maximum_path_c\n", encoding="utf-8")
         ma_patched += 1
 
     if uses_webrtcvad:
