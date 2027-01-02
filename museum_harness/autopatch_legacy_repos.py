@@ -450,12 +450,17 @@ def patch_python_text(src: str) -> str:
         "np.random.choice(range(len(self)), size=size, replace=False)",
         "np.random.choice(range(len(self)), size=min(size, len(self)), replace=False)",
     )
-    # Piper pysilero-vad: совместимость со старыми/новыми версиями SileroVoiceActivityDetector
+    # Piper pysilero-vad: совместимость со старыми/новыми версиями SileroVoiceActivityDetector (512 int16 samples = 1024 bytes)
+    _piper_vad_new = (
+        "prob = vad.process_array(chunk) if hasattr(vad, 'process_array') else "
+        "(lambda _np, _c: float(vad((_np.clip(_np.pad(_c, (0, max(0, 512 - len(_c)))), -1.0, 1.0)[:512] * 32767.0).astype(_np.int16).tobytes())))(__import__('numpy'), chunk)"
+    )
+    src = src.replace(
+        "prob = vad.process_array(chunk) if hasattr(vad, 'process_array') else float(vad(chunk))",
+        _piper_vad_new,
+    )
     if "hasattr(vad, 'process_array')" not in src:
-        src = src.replace(
-            "prob = vad.process_array(chunk)",
-            "prob = vad.process_array(chunk) if hasattr(vad, 'process_array') else float(vad(chunk))",
-        )
+        src = src.replace("prob = vad.process_array(chunk)", _piper_vad_new)
 
     def _fix_torch_load(m):
         inner = m.group(1)
