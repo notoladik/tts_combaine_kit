@@ -306,6 +306,73 @@ def _patch_multiline_stft(src: str) -> str:
     return "".join(out)
 
 
+def _patch_torch_qr(src: str) -> str:
+    """Заменяет torch.qr(...) (включая вложенные скобки) на torch.linalg.qr(..., mode=...)."""
+    out = []
+    pos = 0
+    needle = "torch.qr("
+    while True:
+        idx = src.find(needle, pos)
+        if idx == -1:
+            out.append(src[pos:])
+            break
+        # Пропускаем, если перед torch.qr( стоит точка или идентификатор (например, my_torch.qr или torch.linalg.qr)
+        if idx > 0 and (src[idx - 1].isalnum() or src[idx - 1] in "_."):
+            out.append(src[pos:idx + len(needle)])
+            pos = idx + len(needle)
+            continue
+        depth = 1
+        j = idx + len(needle)
+        while j < len(src) and depth > 0:
+            ch = src[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            out.append(src[pos:])
+            break
+        inner = src[idx + len(needle):j - 1]
+        # Разбиваем аргументы верхнего уровня, учитывая (), [], {}
+        args = []
+        buf = []
+        bdepth = 0
+        for ch in inner:
+            if ch in "([{":
+                bdepth += 1
+            elif ch in ")]}":
+                bdepth = max(0, bdepth - 1)
+            if ch == "," and bdepth == 0:
+                args.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            args.append("".join(buf))
+        args = [a.strip() for a in args if a.strip()]
+        out.append(src[pos:idx])
+        if not args:
+            out.append(src[idx:j])
+        else:
+            first_arg = args[0]
+            mode = "'reduced'"
+            extra_args = []
+            for a in args[1:]:
+                if re.fullmatch(r"some\s*=\s*False", a):
+                    mode = "'complete'"
+                elif re.fullmatch(r"some\s*=\s*True", a):
+                    mode = "'reduced'"
+                elif re.match(r"out\s*=", a):
+                    extra_args.append(a)
+                else:
+                    extra_args.append(a)
+            parts = [first_arg, f"mode={mode}"] + extra_args
+            out.append(f"torch.linalg.qr({', '.join(parts)})")
+        pos = j
+    return "".join(out)
+
+
 def patch_python_text(src: str) -> str:
     src = re.sub(r"\bnp\.float\b(?!\d)", "np.float64", src)
     src = re.sub(r"\bnp\.int\b(?!\d)", "int", src)
@@ -343,14 +410,19 @@ def patch_python_text(src: str) -> str:
     src = re.sub(r"\bnum_workers\s*=\s*(?:[4-9]|[1-9]\d+)\b", "num_workers=2", src)
     # SciPy >= 1.13 перенёс kaiser в scipy.signal.windows
     src = re.sub(r"\bfrom\s+scipy\.signal\s+import\s+kaiser\b", "from scipy.signal.windows import kaiser", src)
-    # PyTorch 2.x удалил torch.qr -> torch.linalg.qr
-    src = re.sub(r"\btorch\.qr\(([^,)\n]+),\s*some\s*=\s*False\s*\)", r"torch.linalg.qr(\1, mode='complete')", src)
-    src = re.sub(r"\btorch\.qr\(([^,)\n]+)(?:,\s*some\s*=\s*True)?\s*\)", r"torch.linalg.qr(\1, mode='reduced')", src)
+    # PyTorch 2.x удалил torch.qr -> torch.linalg.qr (включая вызовы со вложенными скобками)
+    src = _patch_torch_qr(src)
     # ForwardTacotron BinnedLengthSampler падает, если батч > длины маленького датасета
+    # (и авточиним уже пропатченный ранее len(self.lengths) -> len(self))
     src = src.replace(
-        "binned_idx = np.stack(bins).reshape(-1)",
         "binned_idx = np.stack(bins).reshape(-1) if bins else np.arange(len(self.lengths))",
+        "binned_idx = np.stack(bins).reshape(-1) if bins else np.arange(len(self))",
     )
+    if "binned_idx = np.stack(bins).reshape(-1) if bins else" not in src:
+        src = src.replace(
+            "binned_idx = np.stack(bins).reshape(-1)",
+            "binned_idx = np.stack(bins).reshape(-1) if bins else np.arange(len(self))",
+        )
     # Grad-TTS sample_test_batch падает на маленьких валидациях (len(val) < params.test_size)
     src = src.replace(
         "np.random.choice(range(len(self)), size=size, replace=False)",

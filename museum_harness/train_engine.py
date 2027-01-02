@@ -749,21 +749,44 @@ def run_legacy(repo_key: str, args):
         entry = "train_multi_speaker.py" if (grad_sub / "train_multi_speaker.py").exists() else "train.py"
         _run([sys.executable, entry], cwd=grad_sub)
     elif repo_key == "styletts2":
-        st_cfg = {
-            "log_dir": str(run_out),
-            "save_freq": max(1, args.save_every // 500),
-            "batch_size": min(args.batch_size, 8),
-            "epochs": max(10, args.max_steps // 200),
-            "preprocess_params": {"sr": 22050, "spect_params": {"n_fft": 1024, "win_length": 1024, "hop_length": 256}},
-            "data_params": {
-                "train_data": str(cfg_out / "train_multispeaker_ipa.txt"),
-                "val_data": str(cfg_out / "val_multispeaker_ipa.txt"),
-                "root_path": str(ds_root),
-            },
+        _ensure_pip_pkgs([("yaml", "PyYAML"), ("munch", "munch"), ("einops", "einops"), ("einops_exts", "einops-exts"), ("phonemizer", "phonemizer")])
+        st_cfg = {}
+        st_tpl = repo_dir / "Configs" / "config.yml"
+        if st_tpl.is_file():
+            try:
+                import yaml as _yaml
+                loaded = _yaml.safe_load(st_tpl.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    st_cfg = loaded
+            except Exception:
+                st_cfg = {}
+        st_epochs = max(10, args.max_steps // 200)
+        st_cfg["log_dir"] = str(run_out)
+        st_cfg["save_freq"] = max(1, args.save_every // 500)
+        st_cfg["batch_size"] = min(args.batch_size, 8)
+        st_cfg["epochs"] = st_epochs
+        st_cfg["epochs_1st"] = st_epochs
+        st_cfg["epochs_2nd"] = st_epochs
+        st_cfg["preprocess_params"] = {
+            **dict(st_cfg.get("preprocess_params") or {}),
+            "sr": 22050,
+            "spect_params": {"n_fft": 1024, "win_length": 1024, "hop_length": 256},
         }
-        st_yaml = run_out / "config_ru.yml"
-        st_yaml.write_text(json.dumps(st_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        _ensure_pip_pkgs([("munch", "munch"), ("einops", "einops"), ("einops_exts", "einops-exts"), ("phonemizer", "phonemizer")])
+        st_data_params = dict(st_cfg.get("data_params") or {})
+        st_data_params["train_data"] = str(cfg_out / "train_multispeaker_ipa.txt")
+        st_data_params["val_data"] = str(cfg_out / "val_multispeaker_ipa.txt")
+        st_data_params["root_path"] = str(ds_root)
+        ood_path = st_data_params.get("OOD_data")
+        if not ood_path or not (repo_dir / str(ood_path)).is_file():
+            st_data_params["OOD_data"] = str(cfg_out / "val_multispeaker_ipa.txt")
+        st_cfg["data_params"] = st_data_params
+        # Сохраняем конфиг ВНЕ log_dir (run_out), иначе train_first.py падает с shutil.SameFileError
+        st_yaml = cfg_out / "styletts2_config_ru.yml"
+        try:
+            import yaml as _yaml
+            st_yaml.write_text(_yaml.safe_dump(st_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        except Exception:
+            st_yaml.write_text(json.dumps(st_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         _run([sys.executable, "train_first.py", "--config_path", str(st_yaml)], cwd=repo_dir)
     elif repo_key == "forward_tacotron":
         if (repo_dir / "preprocess.py").exists() and (repo_dir / "train_forward.py").exists():
@@ -819,9 +842,18 @@ def run_legacy(repo_key: str, args):
                     for sec_k in ("tacotron", "forward_tacotron"):
                         tr_sec = ydata.get(sec_k, {}).get("training") if isinstance(ydata.get(sec_k), dict) else None
                         if isinstance(tr_sec, dict) and isinstance(tr_sec.get("schedule"), list):
-                            for row_s in tr_sec["schedule"]:
+                            for i_s, row_s in enumerate(tr_sec["schedule"]):
                                 if isinstance(row_s, list) and len(row_s) >= 4:
                                     row_s[3] = min(int(row_s[3]), ft_bs)
+                                elif isinstance(row_s, str):
+                                    parts_s = row_s.split(",")
+                                    if len(parts_s) >= 4:
+                                        try:
+                                            cur_bs = int(parts_s[3].strip().replace("_", ""))
+                                            parts_s[3] = f" {min(cur_bs, ft_bs)}"
+                                            tr_sec["schedule"][i_s] = ",".join(parts_s)
+                                        except ValueError:
+                                            pass
                     ft_cfg_p.write_text(yaml.safe_dump(ydata, allow_unicode=True, sort_keys=False), encoding="utf-8")
                 except Exception:
                     ft_cfg_p = cfg_tpl
@@ -993,9 +1025,15 @@ def run_modern_standalone(target: str, args):
             ("lightning", "lightning"),
             ("onnxruntime", "onnxruntime"),
             ("pysilero_vad", "pysilero-vad"),
-            ("jsonargparse", "jsonargparse[signatures]"),
+            ("jsonargparse", "jsonargparse[signatures]>=4.27.7,<4.49"),
             ("pathvalidate", "pathvalidate"),
         ])
+        try:
+            import jsonargparse as _ja
+            if not hasattr(_ja.ArgumentParser, "add_instantiator"):
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "jsonargparse[signatures]>=4.27.7,<4.49"], check=False)
+        except Exception:
+            pass
         for pip_cmd in (
             [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", f"{repo_dir}[train]"],
             [sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", "-e", str(repo_dir)],
